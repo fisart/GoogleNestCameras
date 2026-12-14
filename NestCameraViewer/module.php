@@ -65,6 +65,8 @@ class NestCameraViewer extends IPSModuleStrict
         $this->RegisterPropertyInteger('AutoRefreshSeconds', 0);
         $this->RegisterPropertyInteger('MotionPulseSeconds', 10);
         $this->RegisterPropertyString('ManualEventDeviceMappings', '[]');
+        $this->RegisterMessage(0, IPS_KERNELMESSAGE);
+        $this->RegisterTimer('StartupTimer', 0, 'NESTCAM_RetryStartup($_IPS[\'TARGET\']);');
         $this->RegisterTimer('RefreshTimer', 0, 'NESTCAM_AutoRefresh($_IPS[\'TARGET\']);');
         $this->RegisterTimer('PulseResetTimer', 0, 'NESTCAM_ProcessPulseReset($_IPS[\'TARGET\']);');
         // Attributes
@@ -98,11 +100,106 @@ class NestCameraViewer extends IPSModuleStrict
         $this->RegisterVariableString('AuthorizationURL', 'Authorization URL', '', 80);
     }
 
+    public function MessageSink(int $TimeStamp, int $SenderID, int $Message, array $Data): void
+    {
+        if ($SenderID === 0 && $Message === IPS_KERNELMESSAGE && ($Data[0] ?? null) === KR_READY
+            && $this->GetBuffer('StartupPending') === 'kernel') {
+            $this->RetryStartup();
+        }
+    }
+
     public function ApplyChanges(): void
     {
         parent::ApplyChanges();
 
         $this->SetTimerInterval('RefreshTimer', 0);
+        $this->SetTimerInterval('StartupTimer', 0);
+        $this->SetBuffer('StartupPending', 'kernel');
+        $this->SetBuffer('StartupRetries', '60');
+        $this->RetryStartup();
+    }
+
+    public function RetryStartup(): void
+    {
+        $pending = $this->GetBuffer('StartupPending');
+        if ($pending === '') {
+            return;
+        }
+
+        $waiting = 'kernel';
+        $error = '';
+        if (IPS_GetKernelRunlevel() === KR_READY) {
+            $waiting = 'Secrets Manager';
+            $vaultID = $this->ReadPropertyInteger('VaultInstanceID');
+            if ($vaultID <= 0 || !IPS_InstanceExists($vaultID)) {
+                $error = 'Vault instance missing';
+            } else {
+                try {
+                    $manager = IPS_GetInstance($vaultID);
+                    $backendID = null;
+                    if (strtoupper($manager['ModuleInfo']['ModuleID'] ?? '') !== '{7C5A3841-3F7B-4D2A-9E1C-5B6D8F9A0E12}') {
+                        $error = 'Invalid Secrets Manager instance';
+                    } elseif ($manager['InstanceStatus'] === self::STATUS_ACTIVE && function_exists('SEC_GetSecret')) {
+                        $backendID = IPS_GetProperty($vaultID, 'NativeBackendInstanceID');
+                    }
+                    // With automatic selection the adapter owns backend discovery and binding.
+                    if ($backendID === 0) {
+                        $waiting = '';
+                    } elseif (is_int($backendID)) {
+                        $waiting = 'Secrets backend';
+                        if ($backendID < 0 || !IPS_InstanceExists($backendID)) {
+                            $error = 'Secrets backend instance missing';
+                        } else {
+                            $backend = IPS_GetInstance($backendID);
+                            if (strtoupper($backend['ModuleInfo']['ModuleID'] ?? '') !== '{52165EDD-B2C0-40EC-8A59-42A97319B6E2}') {
+                                $error = 'Invalid Secrets backend instance';
+                            } elseif ($backend['InstanceStatus'] === self::STATUS_ACTIVE) {
+                                $waiting = '';
+                            }
+                        }
+                    }
+                    if ($waiting === '') {
+                        $waiting = 'local OAuth record';
+                        $oauth = $this->LoadOAuthStaticConfig();
+                        if (trim($oauth['EnterpriseID']) === '') {
+                            $error = 'EnterpriseID missing from local OAuth config';
+                        }
+                        $waiting = '';
+                    }
+                } catch (Throwable $e) {
+                    // An unavailable interface or an empty adapter response can be transient.
+                    if (str_starts_with($e->getMessage(), 'OAuthConnectionIdent ')
+                        || str_starts_with($e->getMessage(), 'Local OAuth record not found:')
+                        || $e->getMessage() === 'Local vault data is not valid JSON') {
+                        $error = 'Local OAuth setup missing or invalid';
+                    }
+                }
+            }
+        }
+
+        if ($error === '' && $waiting !== '') {
+            $remaining = (int) $this->GetBuffer('StartupRetries');
+            if ($remaining > 0) {
+                $this->SetBuffer('StartupRetries', (string) ($remaining - 1));
+                if ($remaining === 60 || $pending !== $waiting) {
+                    $this->SetBuffer('StartupPending', $waiting);
+                    $this->SetStatus(self::STATUS_CREATING);
+                    $this->SetValue('StreamStatus', 'Waiting for ' . $waiting);
+                }
+                $this->SetTimerInterval('StartupTimer', 1000);
+                return;
+            }
+            $error = 'Startup timed out waiting for ' . $waiting;
+        }
+
+        $this->SetTimerInterval('StartupTimer', 0);
+        $this->SetBuffer('StartupPending', '');
+        if ($error !== '') {
+            $this->SetStatus(self::STATUS_TOKEN_ERROR);
+            $this->SetValue('StreamStatus', $error);
+            $this->SetValue('ViewerHTML', $this->BuildPlaceholderHtml($error));
+            return;
+        }
 
         $autoRefreshSeconds = max(0, $this->ReadPropertyInteger('AutoRefreshSeconds'));
 
@@ -147,15 +244,6 @@ class NestCameraViewer extends IPSModuleStrict
         }
 
         if ($this->ReadPropertyBoolean('IsTokenMaster')) {
-            try {
-                $this->LoadOAuthStaticConfig();
-            } catch (Throwable $e) {
-                $this->SetStatus(self::STATUS_TOKEN_ERROR);
-                $this->SetValue('StreamStatus', 'Local OAuth setup missing or invalid');
-                $this->SetValue('ViewerHTML', $this->BuildPlaceholderHtml('Local OAuth setup missing or invalid'));
-                return;
-            }
-
             $refreshToken = trim((string) GetValue($this->GetIDForIdent('RefreshToken')));
             if ($refreshToken === '') {
                 $this->SetStatus(self::STATUS_TOKEN_ERROR);
