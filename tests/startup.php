@@ -88,7 +88,18 @@ class IPSModuleStrict {
     public function ReadAttributeString($key) { return $this->attributes[$key] ?? ''; }
     public function WriteAttributeString($key,$v) { $this->attributes[$key] = $v; }
     public function GetIDForIdent($key) { return $key === 'AccessTokenExpiresAt' ? 33 : 32; }
-    public function RegisterHook($hook) {}
+    public function RegisterAttributeBoolean($key,$default) { $this->attributes[$key] ??= $default; }
+    public function ReadAttributeBoolean($key) { return $this->attributes[$key]; }
+    public function WriteAttributeBoolean($key,$v) { $this->attributes[$key] = $v; }
+    public array $registered = [], $removed = [];
+    public string $rejectHook = '';
+    public function RegisterHook($hook) {
+        if ($hook === $this->rejectHook) return false;
+        $this->registered[] = $hook;
+        return true;
+    }
+    public function UnregisterHook($hook) { $this->removed[] = $hook; }
+    public function Destroy(): void {}
     public function LogMessage(...$args) {}
     public function __call($name,$args) {
         if (!preg_match('/^Register(Property|Attribute|Variable)/', $name)) throw new Exception($name);
@@ -219,4 +230,58 @@ $v = viewer();
 $v->properties['AutoRefreshSeconds'] = 0;
 $v->ApplyChanges();
 check($v->status === 102 && !$v->timers['RefreshTimer'] && !$renewals, 'mirror honours disabled auto-refresh');
-echo "Startup regression: $checks checks passed.\n";
+// Empty CLI request bodies reach the event handler (400). Unowned paths return 404.
+function checkEventRoute(NestCameraViewer $viewer, string $hook, bool $owned): void {
+    $_SERVER['REQUEST_URI'] = '/hook/' . $hook . '?fixture=1';
+    http_response_code(200);
+    ob_start();
+    (new ReflectionMethod($viewer, 'ProcessHookData'))->invoke($viewer);
+    $body = ob_get_clean();
+    check(http_response_code() === ($owned ? 400 : 404) && $body === ($owned ? 'Missing body' : 'Not found'),
+        'event routing for ' . $viewer->InstanceID . ' at ' . $hook);
+}
+$beforeHooks = $checks;
+$legacy = 'webhook_for_google_events';
+$old = viewer();
+$old->properties['HookName'] = $old->attributes['RegisteredHookName'] = 'pool';
+$old->ApplyChanges();
+check($old->registered === [$legacy, 'pool'], 'upgraded viewer keeps both URLs');
+checkEventRoute($old, $legacy, true);
+
+foreach ([41 => 42, 42 => 41] as $id => $otherID) {
+    $new = viewer();
+    $new->InstanceID = $id;
+    $new->properties['HookName'] = 'viewer_' . $id;
+    $route = $legacy . '_' . $id;
+    $level = 10101;
+    $new->ApplyChanges();
+    check(!$new->registered, 'no hooks before kernel readiness');
+    $level = KR_READY;
+    $new->RetryStartup();
+    check($new->registered === [$route, 'viewer_' . $id], 'distinct new event hook');
+    checkEventRoute($new, $route, true);
+    checkEventRoute($new, $legacy, false);
+    checkEventRoute($new, $legacy . '_' . $otherID, false);
+    checkEventRoute($old, $route, false);
+    $new->properties['HookName'] = 'renamed_' . $id;
+    $new->ApplyChanges();
+    check(array_slice($new->registered, -2) === [$route, 'renamed_' . $id], 'viewer rename preserves event URL');
+    $new->buffers = $new->registered = $new->removed = [];
+    $new->Create();
+    $new->ApplyChanges();
+    check($new->registered === [$route, 'renamed_' . $id], 'restart retains per-instance routing');
+    $new->Destroy();
+    check($new->removed === [$route, 'renamed_' . $id], 'remove only the current viewer hooks');
+    checkEventRoute($new, $route, false);
+    checkEventRoute($old, $legacy, true);
+}
+$failed = viewer();
+$failed->rejectHook = $legacy . '_' . $failed->InstanceID;
+$failed->ApplyChanges();
+checkEventRoute($failed, $failed->rejectHook, false);
+$failed->Destroy();
+check(!in_array($failed->rejectHook, $failed->removed, true), 'never remove a rejected hook');
+$old->Destroy();
+check($old->removed === [$legacy, 'pool'], 'legacy destroy retains previous behavior');
+echo "Startup regression: $beforeHooks checks passed.\n";
+echo "Event hook regression: " . ($checks - $beforeHooks) . " checks passed.\n";

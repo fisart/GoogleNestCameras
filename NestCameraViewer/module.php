@@ -74,6 +74,7 @@ class NestCameraViewer extends IPSModuleStrict
         $this->RegisterAttributeString('LastOfferSummary', '');
         $this->RegisterAttributeString('LastAnswerSummary', '');
         $this->RegisterAttributeString('RegisteredHookName', '');
+        $this->RegisterAttributeBoolean('UseInstanceEventHook', false);
         $this->RegisterAttributeString('RegisteredCameraHooksJson', '[]');
         $this->RegisterAttributeString('HookDeviceMapJson', '{}');
         $this->RegisterAttributeString('OAuthLastState', '');
@@ -211,10 +212,23 @@ class NestCameraViewer extends IPSModuleStrict
             return;
         }
 
-        $this->RegisterHook('webhook_for_google_events');
-
         $hookName = $this->NormalizeHookName($this->ReadPropertyString('HookName'));
         $oldHookName = $this->ReadAttributeString('RegisteredHookName');
+
+        // Preserve the original event URL for viewers registered before this upgrade.
+        if ($oldHookName === '') {
+            $this->WriteAttributeBoolean('UseInstanceEventHook', true);
+        }
+        $eventHookName = 'webhook_for_google_events';
+        if ($this->ReadAttributeBoolean('UseInstanceEventHook')) {
+            $eventHookName .= '_' . $this->InstanceID;
+        }
+        if ($this->RegisterHook($eventHookName)) {
+            $this->SetBuffer('RegisteredEventHookName', $eventHookName);
+        } else {
+            $this->SetBuffer('RegisteredEventHookName', '');
+            $this->LogMessage('Google event webhook registration failed: ' . $eventHookName, KL_MESSAGE);
+        }
 
         if ($oldHookName !== '' && $oldHookName !== $hookName) {
             $this->UnregisterHook($oldHookName);
@@ -332,7 +346,11 @@ class NestCameraViewer extends IPSModuleStrict
     {
         $this->SetTimerInterval('RefreshTimer', 0);
 
-        $this->UnregisterHook('webhook_for_google_events');
+        $eventHookName = $this->GetBuffer('RegisteredEventHookName');
+        if ($eventHookName !== '') {
+            $this->UnregisterHook($eventHookName);
+            $this->SetBuffer('RegisteredEventHookName', '');
+        }
         $this->SetTimerInterval('PulseResetTimer', 0);
         $registeredHookName = $this->ReadAttributeString('RegisteredHookName');
         if (is_string($registeredHookName) && $registeredHookName !== '') {
@@ -958,8 +976,8 @@ class NestCameraViewer extends IPSModuleStrict
         $path = parse_url($uri, PHP_URL_PATH);
         $path = is_string($path) ? $path : '';
 
-        $eventHookName = 'webhook_for_google_events';
-        if ($path === '/hook/' . $eventHookName) {
+        $eventHookName = $this->GetBuffer('RegisteredEventHookName');
+        if ($eventHookName !== '' && $path === '/hook/' . $eventHookName) {
             if ($this->ReadPropertyBoolean('Debug')) $this->LogMessage('Google event hook entered', KL_MESSAGE);
             try {
                 $rawBody = @file_get_contents('php://input');
