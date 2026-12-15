@@ -9,5 +9,14 @@ jobs:
       - uses: actions/checkout@v4
       - name: PHP syntax and portal resolver regression
         run: |
-          php -l libs/SystemPortalNavigation.php
-          php tests/system_portal_navigation.php
+          php -l .libs/SystemPortalNavigation.php
+          php .tests/system_portal_navigation.php
+          for file in NestCameraViewer/*.php; do php -l "$file"; done
+          php -n .tests/startup.php
+          php -n .tests/nest-v2.php
+          php .tests/push.php
+      - name: Dashboard layout and video privacy
+        run: |
+          npm install --no-save --ignore-scripts playwright@1.56.1
+          npx playwright install --with-deps chromium
+          node .tests/dashboard.cjs

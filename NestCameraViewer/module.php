@@ -1,11 +1,16 @@
 <?php
 
 declare(strict_types=1);
-require_once __DIR__ . '/../libs/SystemPortalNavigation.php';
+require_once __DIR__ . '/../.libs/SystemPortalNavigation.php';
+require_once __DIR__.'/Security.php';
+require_once __DIR__.'/Configuration.php';
+require_once __DIR__.'/Dashboard.php';
 
 
 class NestCameraViewer extends IPSModuleStrict
 {
+    use NestSecurity, NestConfiguration, NestDashboard;
+
     private const STATUS_CREATING = 101;
     private const STATUS_ACTIVE = 102;
     private const STATUS_TOKEN_ERROR = 200;
@@ -29,6 +34,13 @@ class NestCameraViewer extends IPSModuleStrict
     public function Create(): void
     {
         parent::Create();
+        $this->RegisterPropertyBoolean('Enabled',true);
+        $this->RegisterPropertyBoolean('WebEnabled',true);
+        $this->RegisterPropertyBoolean('UseVaultTokens',false);
+        foreach (['PortalInstanceID','DocumentationInstanceID','BackupInstanceID'] as $k) $this->RegisterPropertyInteger($k,0);
+        foreach (['EventAudience','EventServiceAccount','GlobalClientRecord'] as $k) $this->RegisterPropertyString($k,'');
+        $this->RegisterPropertyString('DevicePreferences','[]');
+        $this->RegisterAttributeString('EventHistory','[]');
 
         // Shared vault instance
         $this->RegisterPropertyInteger('VaultInstanceID', 0);
@@ -59,7 +71,7 @@ class NestCameraViewer extends IPSModuleStrict
         $this->RegisterPropertyInteger('ExternalRefreshTokenVariableID', 0);
 
         // WebHook protection
-        $this->RegisterPropertyInteger('AuthMode', 0);
+        $this->RegisterPropertyInteger('AuthMode', 2);
         $this->RegisterPropertyBoolean('AutoExtend', true);
         $this->RegisterPropertyBoolean('Debug', false);
         $this->RegisterPropertyInteger('AutoRefreshSeconds', 0);
@@ -115,6 +127,18 @@ class NestCameraViewer extends IPSModuleStrict
 
         $this->SetTimerInterval('RefreshTimer', 0);
         $this->SetTimerInterval('StartupTimer', 0);
+        $this->SetBuffer('CsrfKey',bin2hex(random_bytes(32)));
+        if (!$this->ReadPropertyBoolean('Debug')) $this->SetBuffer('NestLog','');
+        if (!$this->ReadPropertyBoolean('Enabled')) {
+            $this->SetBuffer('StartupPending','');
+            $this->SetTimerInterval('PulseResetTimer',0);
+            $this->SetValue('ViewerHTML','Disabled');
+            $this->WriteAttributeString('CachedDevicesJson','[]');
+            $this->SetBuffer('LastSync','');
+            $this->SetValue('StreamStatus','Disabled');
+            $this->SetStatus(104);
+            return;
+        }
         $this->SetBuffer('StartupPending', 'kernel');
         $this->SetBuffer('StartupRetries', '60');
         $this->RetryStartup();
@@ -138,7 +162,9 @@ class NestCameraViewer extends IPSModuleStrict
                 try {
                     $manager = IPS_GetInstance($vaultID);
                     $backendID = null;
-                    if (strtoupper($manager['ModuleInfo']['ModuleID'] ?? '') !== '{7C5A3841-3F7B-4D2A-9E1C-5B6D8F9A0E12}') {
+                    if (strtoupper($manager['ModuleInfo']['ModuleID'] ?? '') === self::BACKEND) {
+                        if ($manager['InstanceStatus']===self::STATUS_ACTIVE && function_exists('SECB_GetExplorerFields')) $waiting='';
+                    } elseif (strtoupper($manager['ModuleInfo']['ModuleID'] ?? '') !== '{7C5A3841-3F7B-4D2A-9E1C-5B6D8F9A0E12}') {
                         $error = 'Invalid Secrets Manager instance';
                     } elseif ($manager['InstanceStatus'] === self::STATUS_ACTIVE && function_exists('SEC_GetSecret')) {
                         $backendID = IPS_GetProperty($vaultID, 'NativeBackendInstanceID');
@@ -212,6 +238,15 @@ class NestCameraViewer extends IPSModuleStrict
             return;
         }
 
+        if ($this->ReadPropertyBoolean('WebEnabled')) {
+            $dashboard=$this->dashboardHook();
+            if (!$this->routeAvailable($dashboard) || !$this->RegisterHook($dashboard)) {
+                $this->SetValue('StreamStatus','Dashboard hook conflict');
+                $this->SetStatus(self::STATUS_GOOGLE_ERROR);
+                return;
+            }
+            $this->SetBuffer('RegisteredDashboard',$dashboard);
+        }
         $hookName = $this->NormalizeHookName($this->ReadPropertyString('HookName'));
         $oldHookName = $this->ReadAttributeString('RegisteredHookName');
 
@@ -223,7 +258,7 @@ class NestCameraViewer extends IPSModuleStrict
         if ($this->ReadAttributeBoolean('UseInstanceEventHook')) {
             $eventHookName .= '_' . $this->InstanceID;
         }
-        if ($this->RegisterHook($eventHookName)) {
+        if ($this->routeAvailable($eventHookName) && $this->RegisterHook($eventHookName)) {
             $this->SetBuffer('RegisteredEventHookName', $eventHookName);
         } else {
             $this->SetBuffer('RegisteredEventHookName', '');
@@ -235,7 +270,11 @@ class NestCameraViewer extends IPSModuleStrict
         }
 
         if ($hookName !== '') {
-            $this->RegisterHook($hookName);
+            if (!$this->routeAvailable($hookName) || !$this->RegisterHook($hookName)) {
+                $this->SetStatus(self::STATUS_GOOGLE_ERROR);
+                $this->SetValue('StreamStatus','Viewer hook conflict');
+                return;
+            }
             $this->WriteAttributeString('RegisteredHookName', $hookName);
         }
 
@@ -258,7 +297,7 @@ class NestCameraViewer extends IPSModuleStrict
         }
 
         if ($this->ReadPropertyBoolean('IsTokenMaster')) {
-            $refreshToken = trim((string) GetValue($this->GetIDForIdent('RefreshToken')));
+            $refreshToken = $this->ReadPropertyBoolean('UseVaultTokens') ? ($this->readGrant()['RefreshToken']??'') : trim((string) GetValue($this->GetIDForIdent('RefreshToken')));
             if ($refreshToken === '') {
                 $this->SetStatus(self::STATUS_TOKEN_ERROR);
                 $this->SetValue('StreamStatus', 'Bootstrap required: no local refresh token');
@@ -310,14 +349,15 @@ class NestCameraViewer extends IPSModuleStrict
 
             $this->SetStatus(self::STATUS_GOOGLE_ERROR);
             $this->SetValue('StreamStatus', $message);
+            if ($autoRefreshSeconds>0 && preg_match('/HTTP (0|429|5[0-9]{2})$/',$detail)) $this->SetTimerInterval('RefreshTimer',max(60,$autoRefreshSeconds)*1000);
             $this->SetValue('ViewerHTML', $this->BuildPlaceholderHtml($message));
             return;
         }
 
         if (count($devices) === 0) {
             $this->SetStatus(self::STATUS_NO_CAMERAS);
-            $this->SetValue('StreamStatus', 'No compatible WEB_RTC cameras found');
-            $this->SetValue('ViewerHTML', $this->BuildPlaceholderHtml('No compatible WEB_RTC cameras found'));
+            $this->SetValue('StreamStatus', 'No Google devices found');
+            $this->SetValue('ViewerHTML', $this->viewerLink());
             return;
         }
 
@@ -332,11 +372,11 @@ class NestCameraViewer extends IPSModuleStrict
         if ($selected === '__ALL__') {
             $this->SetValue('SelectedCameraLabel', 'All');
         } else {
-            $this->SetValue('SelectedCameraLabel', $devices[$selected]['label']);
+            $this->SetValue('SelectedCameraLabel', $devices[$selected]['label'] ?? 'No live camera');
         }
 
         $this->SetValue('StreamStatus', 'Ready');
-        $this->SetValue('ViewerHTML', $this->RenderViewerHtml());
+        $this->SetValue('ViewerHTML', $this->viewerLink());
         $this->SetTimerInterval('RefreshTimer', $autoRefreshSeconds > 0 ? ($autoRefreshSeconds * 1000) : 0);
         $this->SetStatus(self::STATUS_ACTIVE);
     }
@@ -360,6 +400,7 @@ class NestCameraViewer extends IPSModuleStrict
 
         $this->UnregisterGeneratedCameraHooks();
 
+        if ($this->GetBuffer('RegisteredDashboard')===$this->dashboardHook()) $this->UnregisterHook($this->dashboardHook());
         parent::Destroy();
     }
 
@@ -450,7 +491,7 @@ class NestCameraViewer extends IPSModuleStrict
                 [
                     'code'    => self::STATUS_NO_CAMERAS,
                     'icon'    => 'error',
-                    'caption' => 'No compatible WEB_RTC cameras found for viewer'
+                    'caption' => 'No Google devices found'
                 ],
                 [
                     'code'    => self::STATUS_GOOGLE_ERROR,
@@ -484,7 +525,7 @@ class NestCameraViewer extends IPSModuleStrict
             ]
         ];
 
-        foreach ($devices as $deviceName => $device) {
+        foreach ($this->cameras($devices) as $deviceName => $device) {
             $label = (string) ($device['label'] ?? $deviceName);
             $type  = (string) ($device['type'] ?? '');
             $deviceOptions[] = [
@@ -624,14 +665,7 @@ class NestCameraViewer extends IPSModuleStrict
                         'caption' => 'Viewer Hook Name'
                     ],
                     [
-                        'type'    => 'Select',
-                        'name'    => 'AuthMode',
-                        'caption' => 'Viewer WebHook Protection',
-                        'options' => [
-                            ['caption' => 'No password',              'value' => 0],
-                            ['caption' => 'Vault / WebHook password', 'value' => 1],
-                            ['caption' => 'Passkey',                  'value' => 2]
-                        ]
+                        'type'=>'Label','caption'=>'Native passkey authentication required'
                     ],
                     [
                         'type'    => 'CheckBox',
@@ -719,11 +753,7 @@ class NestCameraViewer extends IPSModuleStrict
                         'name'    => 'OAuthSetupClientID',
                         'caption' => 'Client ID'
                     ],
-                    [
-                        'type'    => 'ValidationTextBox',
-                        'name'    => 'OAuthSetupClientSecret',
-                        'caption' => 'Client Secret'
-                    ],
+                    ['type'=>'Label','caption'=>'Configure ClientSecret in Global Secrets. Enter its record path above.'],
                     [
                         'type'    => 'ValidationTextBox',
                         'name'    => 'OAuthSetupRedirectURI',
@@ -768,7 +798,7 @@ class NestCameraViewer extends IPSModuleStrict
                     [
                         'type'    => 'ValidationTextBox',
                         'name'    => 'BootstrapAuthorizationCode',
-                        'caption' => 'Returned Browser URL or Authorization Code'
+                        'caption' => 'Complete HTTPS redirect URL'
                     ]
                 ]
             ],
@@ -910,11 +940,12 @@ class NestCameraViewer extends IPSModuleStrict
             ]
         ];
 
-        return json_encode($form);
+        return json_encode($this->addConsoleControls($form));
     }
 
     public function AutoRefresh(): void
     {
+        if (!$this->ReadPropertyBoolean('Enabled')) return;
         $devices = $this->FetchDevices();
         if ($devices === null) {
             $detail = trim($this->ReadAttributeString('LastGoogleError'));
@@ -927,7 +958,13 @@ class NestCameraViewer extends IPSModuleStrict
             return;
         }
 
+        if ($this->GetStatus()===self::STATUS_GOOGLE_ERROR) {
+            $this->SyncDeviceStructure($devices);
+            $this->SetStatus(self::STATUS_ACTIVE);
+            $this->SetValue('StreamStatus','Ready');
+        }
         $this->UpdateRelevantDeviceValues($devices);
+        $this->healthLog('Device refresh completed');
     }
 
     public function RefreshDevices(): void
@@ -947,7 +984,7 @@ class NestCameraViewer extends IPSModuleStrict
 
         if (count($devices) === 0) {
             $this->SetStatus(self::STATUS_NO_CAMERAS);
-            echo 'No compatible WEB_RTC cameras found';
+            echo 'No Google devices found';
             return;
         }
 
@@ -957,32 +994,35 @@ class NestCameraViewer extends IPSModuleStrict
             $this->SetValue('SelectedCameraLabel', 'All');
         } else {
             $selected = $this->ResolveSelectedDeviceName($devices);
-            $this->SetValue('SelectedCameraLabel', $devices[$selected]['label']);
+            $this->SetValue('SelectedCameraLabel', $devices[$selected]['label'] ?? 'No live camera');
         }
 
         $this->SetStatus(self::STATUS_ACTIVE);
-        echo 'Found ' . count($devices) . ' compatible camera(s)';
+        $this->healthLog('Device inventory refreshed');
+        echo 'Found ' . count($devices) . ' devices, including ' . count($this->cameras($devices)) . ' camera candidates';
     }
 
     public function RebuildViewer(): void
     {
-        $this->SetValue('ViewerHTML', $this->RenderViewerHtml());
+        $this->SetValue('ViewerHTML', $this->viewerLink());
         echo 'Viewer rebuilt';
     }
 
     protected function ProcessHookData(): void
     {
+        if (!$this->ReadPropertyBoolean('Enabled') || IPS_HasChanges($this->InstanceID)) { http_response_code(404); return; }
         $uri = $_SERVER['REQUEST_URI'] ?? '';
         $path = parse_url($uri, PHP_URL_PATH);
         $path = is_string($path) ? $path : '';
 
         $eventHookName = $this->GetBuffer('RegisteredEventHookName');
         if ($eventHookName !== '' && $path === '/hook/' . $eventHookName) {
-            if ($this->ReadPropertyBoolean('Debug')) $this->LogMessage('Google event hook entered', KL_MESSAGE);
+            if (!$this->authenticatedPush()) { http_response_code(403); return; }
+            header('Content-Type: text/plain; charset=utf-8');
             try {
-                $rawBody = @file_get_contents('php://input');
+                $rawBody = file_get_contents('php://input',false,null,0,1048577);
+                if (is_string($rawBody) && strlen($rawBody)>1048576) { http_response_code(413); return; }
                 if ($this->ReadPropertyBoolean('Debug')) $this->LogMessage('Google event raw body length: ' . (is_string($rawBody) ? strlen($rawBody) : -1), KL_MESSAGE);
-                if ($this->ReadPropertyBoolean('Debug') && is_string($rawBody)) $this->LogMessage('Google event raw body: ' . $rawBody, KL_MESSAGE);
                 if (!is_string($rawBody) || $rawBody === '') {
                     http_response_code(400);
                     echo 'Missing body';
@@ -1003,6 +1043,10 @@ class NestCameraViewer extends IPSModuleStrict
                     return;
                 }
 
+                $messageID=$pubsubMessage['messageId']??'';
+                if (!is_string($messageID) || $messageID==='' || strlen($messageID)>256) { http_response_code(400); return; }
+                $seen=json_decode($this->GetBuffer('PushIDs'),true)?:[];
+                if (in_array($messageID,$seen,true)) { http_response_code(204); return; }
                 $messageDataBase64 = (string) ($pubsubMessage['data'] ?? '');
                 if ($messageDataBase64 === '') {
                     if ($this->ReadPropertyBoolean('Debug')) $this->LogMessage('Google event received without data payload', KL_MESSAGE);
@@ -1025,10 +1069,7 @@ class NestCameraViewer extends IPSModuleStrict
                     return;
                 }
 
-                if ($this->ReadPropertyBoolean('Debug')) $this->LogMessage(
-                    'Google event received: ' . json_encode($eventPayload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
-                    KL_MESSAGE
-                );
+
 
                 $deviceName = (string) ($eventPayload['resourceUpdate']['name'] ?? '');
                 if ($deviceName === '') {
@@ -1038,6 +1079,8 @@ class NestCameraViewer extends IPSModuleStrict
                     return;
                 }
 
+                $seen[]=$messageID;
+                $this->SetBuffer('PushIDs',json_encode(array_slice($seen,-256),JSON_THROW_ON_ERROR));
                 $resolvedDevice = $this->ResolveEventDeviceEntry($deviceName);
                 $this->ProcessUnknownEventFilter($eventPayload, $resolvedDevice);
                 if ($this->ReadPropertyBoolean('Debug')) {
@@ -1049,6 +1092,7 @@ class NestCameraViewer extends IPSModuleStrict
                     );
                 }
                 $eventEntries = $eventPayload['resourceUpdate']['events'] ?? [];
+                if (is_array($eventEntries)) $this->recordEvent($deviceName,$eventEntries,(string)($eventPayload['timestamp']??gmdate('c')));
                 $hasMotionEvent = is_array($eventEntries) && array_key_exists('sdm.devices.events.CameraMotion.Motion', $eventEntries);
                 $hasPersonEvent = is_array($eventEntries) && array_key_exists('sdm.devices.events.CameraPerson.Person', $eventEntries);
 
@@ -1184,7 +1228,8 @@ class NestCameraViewer extends IPSModuleStrict
                 echo 'OK';
                 return;
             } catch (Throwable $e) {
-                if ($this->ReadPropertyBoolean('Debug')) $this->LogMessage('Google event hook error: ' . $e->getMessage(), KL_MESSAGE);
+                if ($this->ReadPropertyBoolean('Debug')) $this->LogMessage('Google event processing failed', KL_MESSAGE);
+                if (isset($seen,$messageID)) $this->SetBuffer('PushIDs',json_encode(array_values(array_diff($seen,[$messageID]))));
                 http_response_code(500);
                 echo 'Error';
                 return;
@@ -1192,7 +1237,8 @@ class NestCameraViewer extends IPSModuleStrict
         }
 
         $baseHookName = $this->NormalizeHookName($this->ReadPropertyString('HookName'));
-        $allowedHooks = [$baseHookName];
+        if (!$this->ReadPropertyBoolean('WebEnabled')) { http_response_code(404); return; }
+        $allowedHooks = [$baseHookName,$this->dashboardHook()];
 
         $generatedHooksJson = $this->ReadAttributeString('RegisteredCameraHooksJson');
         if (!is_string($generatedHooksJson) || $generatedHooksJson === '') {
@@ -1229,9 +1275,14 @@ class NestCameraViewer extends IPSModuleStrict
         $action = $_GET['action'] ?? $_POST['action'] ?? 'page';
 
         try {
+            if (!is_string($action) || !$this->browserAccess($action,$path)) return;
+            if ($path==='/hook/'.$this->dashboardHook()) {
+                $this->dashboardRequest($action);
+                return;
+            }
             switch ($action) {
                 case 'page':
-                    $this->EnforceWebhookAuth();
+
                     header('Content-Type: text/html; charset=utf-8');
                     echo $this->RenderViewerHtml();
                     return;
@@ -1245,22 +1296,8 @@ class NestCameraViewer extends IPSModuleStrict
                     return;
 
                 case 'authcheck':
-                    $authMode = $this->ReadPropertyInteger('AuthMode');
-                    if ($authMode === 0) {
-                        $this->SendJson([
-                            'ok'            => true,
-                            'authenticated' => true
-                        ]);
-                        return;
-                    }
-
-                    $this->SendJson([
-                        'ok'            => true,
-                        'authenticated' => $this->IsWebhookAuthenticated(),
-                        'loginUrl'      => $this->GetWebhookLoginUrl()
-                    ]);
+                    $this->SendJson(['ok'=>true,'authenticated'=>true,'csrf'=>$this->csrf(intdiv(time(),1800))]);
                     return;
-
                 case 'devices':
                     $devices = $this->GetCachedDevices();
                     $items = [];
@@ -1279,7 +1316,7 @@ class NestCameraViewer extends IPSModuleStrict
                     return;
 
                 case 'info':
-                    $this->RequireWebhookAuthForApi();
+
                     $deviceName = $this->ResolveRequestDeviceName();
                     $url = 'https://smartdevicemanagement.googleapis.com/v1/' . $deviceName;
                     $result = $this->GoogleRequest($url, 'GET');
@@ -1289,7 +1326,7 @@ class NestCameraViewer extends IPSModuleStrict
                             'ok'       => false,
                             'error'    => 'Device read failed',
                             'httpCode' => $result['httpCode'],
-                            'raw'      => $result['response']
+
                         ], 500);
                         return;
                     }
@@ -1301,7 +1338,7 @@ class NestCameraViewer extends IPSModuleStrict
                     return;
 
                 case 'generate':
-                    $this->RequireWebhookAuthForApi();
+
                     $deviceName = $this->ResolveRequestDeviceName();
                     $offerSdp = $this->ReadPostedOfferSdp();
 
@@ -1332,7 +1369,7 @@ class NestCameraViewer extends IPSModuleStrict
                             'ok'           => false,
                             'error'        => 'GenerateWebRtcStream failed',
                             'httpCode'     => $result['httpCode'],
-                            'raw'          => $result['response'],
+
                             'offerSummary' => $this->SummarizeSdp($offerSdp)
                         ], 500);
                         return;
@@ -1357,7 +1394,7 @@ class NestCameraViewer extends IPSModuleStrict
                     return;
 
                 case 'extend':
-                    $this->RequireWebhookAuthForApi();
+
                     $deviceName = $this->ResolveRequestDeviceName();
                     $mediaSessionId = $_POST['mediaSessionId'] ?? '';
 
@@ -1392,7 +1429,7 @@ class NestCameraViewer extends IPSModuleStrict
                                 'restartRequired' => true,
                                 'error'          => 'Stream session is no longer valid',
                                 'httpCode'       => $result['httpCode'],
-                                'raw'            => $raw
+
                             ], 200);
                             return;
                         }
@@ -1401,7 +1438,7 @@ class NestCameraViewer extends IPSModuleStrict
                             'ok'       => false,
                             'error'    => 'ExtendWebRtcStream failed',
                             'httpCode' => $result['httpCode'],
-                            'raw'      => $result['response']
+
                         ], 500);
                         return;
                     }
@@ -1415,7 +1452,7 @@ class NestCameraViewer extends IPSModuleStrict
                     ]);
                     return;
                 case 'stop':
-                    $this->RequireWebhookAuthForApi();
+
                     $deviceName = $this->ResolveRequestDeviceName();
                     $mediaSessionId = $_POST['mediaSessionId'] ?? '';
 
@@ -1450,7 +1487,7 @@ class NestCameraViewer extends IPSModuleStrict
                                 'restartRequired' => true,
                                 'error'           => 'Stream session is no longer valid',
                                 'httpCode'        => $result['httpCode'],
-                                'raw'             => $raw
+
                             ], 200);
                             return;
                         }
@@ -1459,7 +1496,7 @@ class NestCameraViewer extends IPSModuleStrict
                             'ok'       => false,
                             'error'    => 'StopWebRtcStream failed',
                             'httpCode' => $result['httpCode'],
-                            'raw'      => $result['response']
+
                         ], 500);
                         return;
                     }
@@ -1478,7 +1515,7 @@ class NestCameraViewer extends IPSModuleStrict
         } catch (Throwable $e) {
             $this->SendJson([
                 'ok'    => false,
-                'error' => $e->getMessage()
+                'error' => 'Request failed. Check settings and authorization.'
             ], 500);
         }
     }
@@ -1847,7 +1884,7 @@ class NestCameraViewer extends IPSModuleStrict
         try {
             $token = $this->GetApiAccessToken();
         } catch (Throwable $e) {
-            $msg = 'Access token unavailable: ' . $e->getMessage();
+            $msg = 'Access token unavailable';
             $this->WriteAttributeString('LastGoogleError', $msg);
             $this->LogMessage($msg, KL_ERROR);
             return null;
@@ -1877,7 +1914,7 @@ class NestCameraViewer extends IPSModuleStrict
 
             $detail = 'HTTP ' . $httpCode;
             if ($raw !== '') {
-                $detail .= ' - ' . $raw;
+                $this->healthLog('Device request failed');
             }
 
             $msg = 'Devices request failed: ' . $detail;
@@ -1916,6 +1953,7 @@ class NestCameraViewer extends IPSModuleStrict
             ];
         }
 
+        $this->SetBuffer('LastSync',(string)time());
         $this->WriteAttributeString('CachedDevicesJson', json_encode($devices));
         return $devices;
     }
@@ -1927,7 +1965,7 @@ class NestCameraViewer extends IPSModuleStrict
         try {
             $token = $this->GetApiAccessToken();
         } catch (Throwable $e) {
-            $msg = 'Access token unavailable: ' . $e->getMessage();
+            $msg = 'Access token unavailable';
             $this->WriteAttributeString('LastGoogleError', $msg);
             $this->LogMessage($msg, KL_ERROR);
             return null;
@@ -1956,7 +1994,7 @@ class NestCameraViewer extends IPSModuleStrict
 
             $detail = 'HTTP ' . $httpCode;
             if ($raw !== '') {
-                $detail .= ' - ' . $raw;
+                $this->healthLog('Device request failed');
             }
 
             $msg = 'Single device request failed: ' . $detail;
@@ -2840,15 +2878,13 @@ class NestCameraViewer extends IPSModuleStrict
                 $devices = [];
             }
         }
-        if (!is_array($devices) || count($devices) === 0) {
-            $devices = $this->FetchDevices();
-        }
 
         return is_array($devices) ? $devices : [];
     }
 
     private function ResolveSelectedDeviceName(array $devices): string
     {
+        $devices=$this->cameras($devices);
         $selected = $this->ReadPropertyString('SelectedDeviceName');
 
         if ($selected === '__ALL__') {
@@ -2864,12 +2900,11 @@ class NestCameraViewer extends IPSModuleStrict
 
     private function ResolveRequestDeviceName(): string
     {
-        $devices = $this->GetCachedDevices();
+        $devices = $this->cameras($this->GetCachedDevices());
+        if (!$devices) throw new RuntimeException("No camera available.");
 
         $requested = $_POST['deviceName'] ?? $_GET['deviceName'] ?? '';
-        if ($requested !== '' && isset($devices[$requested])) {
-            return $requested;
-        }
+        if (!is_string($requested) || ($requested!=='' && !isset($devices[$requested]))) throw new RuntimeException('Unknown camera.');
 
         $uri = $_SERVER['REQUEST_URI'] ?? '';
         $path = parse_url($uri, PHP_URL_PATH);
@@ -2895,6 +2930,7 @@ class NestCameraViewer extends IPSModuleStrict
             }
         }
 
+        if ($requested!=='') return $requested;
         $selected = $this->ResolveSelectedDeviceName($devices);
         if ($selected === '__ALL__') {
             return (string) array_key_first($devices);
@@ -2922,6 +2958,18 @@ class NestCameraViewer extends IPSModuleStrict
             throw new Exception('OAuthConnectionIdent must include at least one folder and one record');
         }
 
+        if (function_exists('SECB_GetExplorerFields')) {
+            $backend=$this->nativeBackend();
+            $data=array_column(SECB_GetExplorerFields($backend,'__LOCAL__/'.$path),'Value','Key');
+            if (!$data) throw new RuntimeException('Local OAuth record not found: '.$path);
+            $global=trim($this->ReadPropertyString('GlobalClientRecord'));
+            if ($global!=='') {
+                if (str_starts_with($global,'__')) throw new RuntimeException('Invalid Global record.');
+                $record=array_column(SECB_GetExplorerFields($backend,$global),'Value','Key');
+                $data['ClientSecret']=$record['ClientSecret']??'';
+            }
+            return $this->NormalizeOAuthStaticConfig($data);
+        }
         $rootIdent = array_shift($parts);
 
         // local records are written under __LOCAL__
@@ -2978,6 +3026,7 @@ class NestCameraViewer extends IPSModuleStrict
 
     public function RequestAction($Ident, $Value): void
     {
+        if (!$this->ReadPropertyBoolean('Enabled')) throw new RuntimeException('Module disabled.');
         $variableCatalogJson = $this->ReadAttributeString('VariableCatalogJson');
         if (!is_string($variableCatalogJson) || $variableCatalogJson === '') {
             throw new Exception('Variable catalog is invalid');
@@ -3025,7 +3074,7 @@ class NestCameraViewer extends IPSModuleStrict
         );
 
         if (($result['httpCode'] ?? 0) !== 200) {
-            throw new Exception('Command failed: ' . (string) ($result['response'] ?? ''));
+            throw new Exception('Command failed. Check device and authorization.');
         }
 
         $objectID = (int) ($entry['object_id'] ?? 0);
@@ -3033,13 +3082,7 @@ class NestCameraViewer extends IPSModuleStrict
             $this->WriteValueToVariable($objectID, $Value);
         }
 
-        if ($this->ReadPropertyBoolean('Debug')) $this->LogMessage(
-            'RequestAction success ident=' . $Ident .
-                ' trait=' . $traitName .
-                ' field=' . $fieldPath .
-                ' value=' . json_encode($Value, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
-            KL_MESSAGE
-        );
+        $this->healthLog('Symcon device action completed');
     }
     public function SaveOAuthSetupToLocalVault(): void
     {
@@ -3048,7 +3091,7 @@ class NestCameraViewer extends IPSModuleStrict
             throw new Exception('VaultInstanceID is not configured');
         }
 
-        if (!function_exists('SEC_SetRecordFields')) {
+        if (!function_exists('SECB_SetRecordFields')) {
             throw new Exception('SEC_SetRecordFields() is not available');
         }
 
@@ -3062,13 +3105,13 @@ class NestCameraViewer extends IPSModuleStrict
             'ProjectID'      => $this->ReadPropertyString('OAuthSetupProjectID'),
             'EnterpriseID'   => $this->ReadPropertyString('OAuthSetupEnterpriseID'),
             'ClientID'       => $this->ReadPropertyString('OAuthSetupClientID'),
-            'ClientSecret'   => $this->ReadPropertyString('OAuthSetupClientSecret'),
+
             'RedirectURI'    => $this->ReadPropertyString('OAuthSetupRedirectURI'),
             'Scope'          => $this->ReadPropertyString('OAuthSetupScope'),
             'GoogleAccount'  => ''
         ];
 
-        $ok = SEC_SetRecordFields($vaultID, $path, $fields, 'local');
+        $ok = SECB_SetRecordFields($this->nativeBackend(), $path, $fields, 'local');
         if (!$ok) {
             throw new Exception('Saving local OAuth setup to vault failed');
         }
@@ -3135,6 +3178,7 @@ class NestCameraViewer extends IPSModuleStrict
 
         $authorizationInput = trim($this->ReadPropertyString('BootstrapAuthorizationCode'));
         $authorizationCode  = $authorizationInput;
+        if (!str_starts_with($authorizationInput,'https://')) throw new RuntimeException('Paste the complete HTTPS redirect URL for state validation.');
 
         // Wenn eine komplette URL eingefügt wurde, den code-Parameter extrahieren
         if (str_starts_with($authorizationInput, 'http://') || str_starts_with($authorizationInput, 'https://')) {
@@ -3146,6 +3190,9 @@ class NestCameraViewer extends IPSModuleStrict
             parse_str($query, $params);
             $authorizationCode = isset($params['code']) ? trim((string) $params['code']) : '';
 
+            $expected=$this->ReadAttributeString('OAuthLastState');
+            if ($expected==='' || !hash_equals($expected,(string)($params['state']??'')) || rtrim(explode('?', $authorizationInput,2)[0],'/')!==rtrim($redirectUri,'/'))
+                throw new RuntimeException('Use the matching Google redirect URL.');
             if ($authorizationCode === '') {
                 throw new Exception('No authorization code found in bootstrap URL');
             }
@@ -3185,7 +3232,7 @@ class NestCameraViewer extends IPSModuleStrict
 
         $json = json_decode($response, true);
         if (!is_array($json) || $httpCode !== 200) {
-            throw new Exception('Token exchange failed: ' . $response);
+            throw new Exception('Token exchange failed. Check Google consent and client settings.');
         }
 
         $refreshToken = (string) ($json['refresh_token'] ?? '');
@@ -3196,8 +3243,19 @@ class NestCameraViewer extends IPSModuleStrict
             throw new Exception('Token exchange returned no refresh token');
         }
 
-        $this->StoreMasterTokens($refreshToken, $accessToken, $expiresIn);
+        if (!$this->ReadPropertyBoolean('UseVaultTokens')) {
+            $this->writeGrant($refreshToken,$accessToken);
+            IPS_SetProperty($this->InstanceID,'UseVaultTokens',true);
+            $this->SetValue('AccessTokenExpiresAt',date('c',time()+$expiresIn));
+            $this->WriteAttributeString('OAuthBootstrapCompleted','1');
+        } else {
+            $this->StoreMasterTokens($refreshToken, $accessToken, $expiresIn);
+        }
 
+        $this->WriteAttributeString('OAuthLastState','');
+        $this->SetValue('AuthorizationURL','');
+        IPS_SetProperty($this->InstanceID,'BootstrapAuthorizationCode','');
+        IPS_ApplyChanges($this->InstanceID);
         echo 'Authorization code exchanged successfully';
     }
 
@@ -3237,8 +3295,7 @@ class NestCameraViewer extends IPSModuleStrict
     {
         $expiresAt = time() + $expiresIn;
 
-        $this->SetValue('RefreshToken', $refreshToken);
-        $this->SetValue('AccessToken', $accessToken);
+        $this->writeGrant($refreshToken,$accessToken);
         $this->SetValue('AccessTokenExpiresAt', date('c', $expiresAt));
 
         $this->WriteAttributeString('OAuthBootstrapCompleted', '1');
@@ -3263,12 +3320,7 @@ class NestCameraViewer extends IPSModuleStrict
 
         $token = trim((string) GetValue($varID));
 
-        if ($this->ReadPropertyBoolean('Debug')) $this->LogMessage(
-            'XXX_GetExternalAccessToken varID=' . $varID .
-                ' len=' . strlen($token) .
-                ' sha1=' . sha1($token),
-            KL_MESSAGE
-        );
+        $this->healthLog('Google API activity');
 
         if ($token === '') {
             throw new Exception('External access token variable is empty');
@@ -3279,7 +3331,7 @@ class NestCameraViewer extends IPSModuleStrict
 
     private function GetMasterRefreshToken(): string
     {
-        $token = trim((string) GetValue($this->GetIDForIdent('RefreshToken')));
+        $token = $this->ReadPropertyBoolean('UseVaultTokens') ? ($this->readGrant()['RefreshToken']??'') : trim((string) GetValue($this->GetIDForIdent('RefreshToken')));
         if ($token === '') {
             throw new Exception('No local refresh token available');
         }
@@ -3289,19 +3341,14 @@ class NestCameraViewer extends IPSModuleStrict
 
     private function GetMasterAccessToken(): string
     {
-        $accessToken = trim((string) GetValue($this->GetIDForIdent('AccessToken')));
+        $accessToken = $this->ReadPropertyBoolean('UseVaultTokens') ? ($this->readGrant()['AccessToken']??'') : trim((string) GetValue($this->GetIDForIdent('AccessToken')));
         $expiresText = trim((string) GetValue($this->GetIDForIdent('AccessTokenExpiresAt')));
         $expiresAt = $expiresText !== '' ? strtotime($expiresText) : 0;
         $now = time();
 
         $refreshToken = $this->GetMasterRefreshToken();
 
-        if ($this->ReadPropertyBoolean('Debug')) $this->LogMessage(
-            'XXX_GetMasterAccessToken len=' . strlen($accessToken) .
-                ' sha1=' . sha1($accessToken) .
-                ' expires=' . $expiresText,
-            KL_MESSAGE
-        );
+        $this->healthLog('Google API activity');
 
         if ($refreshToken === '') {
             throw new Exception('OAuth bootstrap required: no local refresh token');
@@ -3310,11 +3357,7 @@ class NestCameraViewer extends IPSModuleStrict
         if ($accessToken === '' || $expiresAt === false || $expiresAt <= ($now + 300)) {
             $accessToken = $this->RefreshMasterAccessToken();
 
-            if ($this->ReadPropertyBoolean('Debug')) $this->LogMessage(
-                'XXX_GetMasterAccessToken refreshed len=' . strlen($accessToken) .
-                    ' sha1=' . sha1($accessToken),
-                KL_MESSAGE
-            );
+            $this->healthLog('Google API activity');
         }
 
         if ($accessToken === '') {
@@ -3366,7 +3409,7 @@ class NestCameraViewer extends IPSModuleStrict
 
         $json = json_decode($response, true);
         if (!is_array($json) || $httpCode !== 200) {
-            throw new Exception('OAuth refresh failed: ' . $response);
+            throw new Exception('OAuth refresh failed. Check Google consent.');
         }
 
         $accessToken = (string) ($json['access_token'] ?? '');
@@ -3378,7 +3421,8 @@ class NestCameraViewer extends IPSModuleStrict
 
         $expiresAt = time() + $expiresIn;
 
-        $this->SetValue('AccessToken', $accessToken);
+        if ($this->ReadPropertyBoolean('UseVaultTokens')) $this->writeGrant($refreshToken,$accessToken);
+        else $this->SetValue('AccessToken', $accessToken);
         $this->SetValue('AccessTokenExpiresAt', date('c', $expiresAt));
 
         return $accessToken;
@@ -3402,13 +3446,7 @@ class NestCameraViewer extends IPSModuleStrict
     {
         $token = $this->GetApiAccessToken();
 
-        if ($this->ReadPropertyBoolean('Debug')) $this->LogMessage(
-            'XXX_GoogleRequest method=' . $method .
-                ' url=' . $url .
-                ' token_len=' . strlen($token) .
-                ' token_sha1=' . sha1($token),
-            KL_MESSAGE
-        );
+        $this->healthLog('Google API activity');
 
         $headers = [
             'Authorization: Bearer ' . $token,
@@ -3428,10 +3466,7 @@ class NestCameraViewer extends IPSModuleStrict
         if ($body !== null) {
             $options[CURLOPT_POSTFIELDS] = json_encode($body, JSON_UNESCAPED_SLASHES);
 
-            if ($this->ReadPropertyBoolean('Debug')) $this->LogMessage(
-                'XXX_GoogleRequest body=' . json_encode($body, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
-                KL_MESSAGE
-            );
+            $this->healthLog('Google API activity');
         }
 
         curl_setopt_array($ch, $options);
@@ -3441,12 +3476,7 @@ class NestCameraViewer extends IPSModuleStrict
         curl_close($ch);
 
         if ($response === false) {
-            $this->LogMessage(
-                'XXX_GoogleRequest FAILED method=' . $method .
-                    ' url=' . $url .
-                    ' curlErr=' . $curlErr,
-                KL_ERROR
-            );
+            $this->healthLog('Google transport unavailable');
 
             return [
                 'httpCode' => 0,
@@ -3455,13 +3485,7 @@ class NestCameraViewer extends IPSModuleStrict
             ];
         }
 
-        $this->LogMessage(
-            'XXX_GoogleRequest response method=' . $method .
-                ' url=' . $url .
-                ' httpCode=' . $httpCode .
-                ' response=' . $response,
-            $httpCode === 200 ? KL_MESSAGE : KL_ERROR
-        );
+        $this->healthLog('Google HTTP '.(int)$httpCode);
 
         return [
             'httpCode' => $httpCode,
@@ -3521,70 +3545,19 @@ class NestCameraViewer extends IPSModuleStrict
 
     private function GetWebhookLoginUrl(): string
     {
-        $vaultID = $this->ReadPropertyInteger('VaultInstanceID');
-        if ($vaultID <= 0) {
-            throw new Exception('VaultInstanceID is not configured');
-        }
-
-        $currentUrl = $_SERVER['REQUEST_URI'] ?? '';
-        return '/hook/secrets_' . $vaultID . '?portal=1&return=' . urlencode($currentUrl);
+        $return=parse_url($_SERVER['REQUEST_URI']??'',PHP_URL_PATH);
+        if (!is_string($return) || !preg_match('~^/hook/[a-zA-Z0-9_-]+$~D',$return)) throw new RuntimeException();
+        return SECB_GetNativePortalLoginURL($this->nativeBackend(),$return,$this->requestContext());
     }
 
     private function IsWebhookAuthenticated(): bool
     {
-        $authMode = $this->ReadPropertyInteger('AuthMode');
-        if ($authMode === 0) {
-            return true;
-        }
-
-        $vaultID = $this->ReadPropertyInteger('VaultInstanceID');
-        if ($vaultID <= 0) {
-            throw new Exception('VaultInstanceID is not configured');
-        }
-
-        if (!function_exists('SEC_IsPortalAuthenticated')) {
-            throw new Exception('SecretsManager functions are not available');
-        }
-
-        return SEC_IsPortalAuthenticated($vaultID);
+        return SECB_IsNativePortalAuthenticatedWithContext($this->nativeBackend(),$this->requestContext())===true;
     }
 
-    private function EnforceWebhookAuth(): void
-    {
-        $authMode = $this->ReadPropertyInteger('AuthMode');
-        if ($authMode === 0) {
-            return;
-        }
 
-        if (!$this->IsWebhookAuthenticated()) {
-            header('Location: ' . $this->GetWebhookLoginUrl());
-            exit;
-        }
-    }
 
-    private function RequireWebhookAuthForApi(): void
-    {
-        $authMode = $this->ReadPropertyInteger('AuthMode');
-        if ($authMode === 0) {
-            return;
-        }
 
-        $vaultID = $this->ReadPropertyInteger('VaultInstanceID');
-        if ($vaultID <= 0) {
-            throw new Exception('VaultInstanceID is not configured');
-        }
-
-        if (!function_exists('SEC_IsPortalAuthenticated')) {
-            throw new Exception('SecretsManager functions are not available');
-        }
-
-        if (!SEC_IsPortalAuthenticated($vaultID)) {
-            $currentUrl = $_SERVER['REQUEST_URI'] ?? '';
-            $loginUrl = '/hook/secrets_' . $vaultID . '?portal=1&return=' . urlencode($currentUrl);
-            header('Location: ' . $loginUrl);
-            exit;
-        }
-    }
 
     private function RenderViewerHtml(?string $forcedDeviceName = null): string
     {
@@ -3598,7 +3571,7 @@ class NestCameraViewer extends IPSModuleStrict
         $autoExtend = $this->ReadPropertyBoolean('AutoExtend') ? 'true' : 'false';
 
         $devices = $this->GetCachedDevices();
-        $selectedDeviceName = $forcedDeviceName ?? $this->ReadPropertyString('SelectedDeviceName');
+        $selectedDeviceName = $forcedDeviceName ?? $this->ResolveSelectedDeviceName($devices);
 
         $hookDeviceMap = json_decode($this->ReadAttributeString('HookDeviceMapJson'), true);
         if (!is_array($hookDeviceMap)) {
@@ -3613,6 +3586,10 @@ class NestCameraViewer extends IPSModuleStrict
             }
         }
 
+        if ($selectedDeviceName!=='__ALL__' && !isset($this->cameras($devices)[$selectedDeviceName]))
+            return $this->BuildPlaceholderHtml('Choose an available camera.');
+        $deviceJSON=json_encode($selectedDeviceName,JSON_HEX_TAG | JSON_HEX_APOS | JSON_THROW_ON_ERROR);
+        $csrf=$this->csrf(intdiv(time(),1800));
         $allMode = ($selectedDeviceName === '__ALL__');
         $cameraLinksHtml = '';
         $allModeDisplay = $allMode ? 'block' : 'none';
@@ -3684,15 +3661,16 @@ class NestCameraViewer extends IPSModuleStrict
             <div id="allModeLinks" style="display: {$allModeDisplay}; padding: 12px; color:#eee;">
             {$cameraLinksHtml}
             </div>
-            <video id="video" autoplay playsinline muted></video>
+            <a style="position:absolute;top:12px;left:12px;z-index:3;color:white;background:#173d42;padding:10px" href="/hook/google_nest_{$this->InstanceID}#cameras">Cameras</a><video id="video" controls autoplay playsinline muted></video>
             <div id="debugBox"></div>
         </div>
 
-        <script>
+        <script nonce="{$this->nonce}">
+        let csrf='{$csrf}', reconnects=0;
         const backendBaseUrl = '{$hookPath}';
         const initialDebug = {$showDebug};
         const autoExtendEnabled = {$autoExtend};
-        const selectedDeviceName = '{$selectedDeviceName}';
+        const selectedDeviceName = {$deviceJSON};
         const allMode = selectedDeviceName === '__ALL__';
 
         const videoEl = document.getElementById('video');
@@ -3801,7 +3779,7 @@ class NestCameraViewer extends IPSModuleStrict
 
         const res = await fetch(backendBaseUrl, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+            headers: { 'X-Nest-CSRF':csrf, 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
             body: body.toString(),
             credentials: 'same-origin'
         });
@@ -3811,6 +3789,7 @@ class NestCameraViewer extends IPSModuleStrict
 
         async function ensureAuthenticated() {
         const data = await callBackendGet('authcheck');
+        csrf=data.csrf;
         if (!data.authenticated) {
             window.location.href = data.loginUrl;
             return false;
@@ -4101,14 +4080,15 @@ HTML;
         $registeredHooks = [];
         $hookDeviceMap = [];
 
-        foreach ($devices as $deviceName => $device) {
+        foreach ($this->cameras($devices) as $deviceName => $device) {
             $label = (string) ($device['label'] ?? '');
             if ($label === '') {
                 continue;
             }
 
             $hookName = $this->NormalizeCameraHookName($label);
-            $this->RegisterHook($hookName);
+            if (isset($hookDeviceMap[$hookName]) || in_array($hookName,[$this->dashboardHook(),$this->GetBuffer('RegisteredEventHookName'),$this->ReadAttributeString('RegisteredHookName')],true)
+                || !$this->routeAvailable($hookName) || !$this->RegisterHook($hookName)) continue;
 
             $registeredHooks[] = $hookName;
             $hookDeviceMap[$hookName] = $deviceName;

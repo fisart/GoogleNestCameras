@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 // Native Symcon metadata fixture. No destination module, action or live vault is invoked.
-require __DIR__ . '/../libs/SystemPortalNavigation.php';
+require __DIR__ . '/../.libs/SystemPortalNavigation.php';
 const PORTAL_GUID = '{922E5A10-A048-463D-A973-97B4BBD9096B}';
 const VAULT_GUID = '{7C5A3841-3F7B-4D2A-9E1C-5B6D8F9A0E12}';
 const HOOK_GUID = '{015A6EB8-D6E5-4B93-B496-0D3F77AE9FE1}';

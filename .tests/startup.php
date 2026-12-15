@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 
-// Run with php -n tests/startup.php. No Symcon runtime, network or real credentials.
+// Run with php -n .tests/startup.php. No Symcon runtime, network or real credentials.
 const IPS_KERNELMESSAGE = 100, KR_READY = 10103, KL_ERROR = 1, KL_MESSAGE = 2;
 const CURLOPT_RETURNTRANSFER = 1, CURLOPT_HTTPHEADER = 2, CURLOPT_TIMEOUT = 3,
     CURLOPT_SSL_VERIFYPEER = 4, CURLOPT_SSL_VERIFYHOST = 5, CURLOPT_CUSTOMREQUEST = 6,
@@ -13,6 +13,8 @@ function check(bool $ok, string $why): void {
     if (!$ok) throw new RuntimeException($why);
     ++$GLOBALS['checks'];
 }
+function IPS_HasChanges($id){return false;}
+function IPS_GetInstanceListByModuleID($module){return [10];}
 function IPS_GetKernelRunlevel() { return $GLOBALS['level']; }
 function IPS_InstanceExists($id) { return in_array($id, [10, 11], true); }
 function IPS_GetInstance($id) {
@@ -20,6 +22,7 @@ function IPS_GetInstance($id) {
     return ['InstanceStatus' => $GLOBALS['status'][$id], 'ModuleInfo' => ['ModuleID' => $GLOBALS['types'][$id] ?? $type]];
 }
 function IPS_GetProperty($id, $name) {
+    if ($name==='Hooks') return '[]';
     check($id === 10 && $name === 'NativeBackendInstanceID', 'unexpected property');
     return $GLOBALS['backend'];
 }
@@ -61,7 +64,7 @@ function curl_error($ch) { return ''; }
 class IPSModuleStrict {
     public int $InstanceID = 7, $status = 0;
     public array $buffers = [], $timers = [], $values = [], $attributes = [], $messages = [];
-    public array $properties = ['VaultInstanceID'=>10, 'AutoRefreshSeconds'=>30, 'ExternalAccessTokenVariableID'=>30,
+    public array $properties = ['Enabled'=>true,'WebEnabled'=>false,'VaultInstanceID'=>10, 'AutoRefreshSeconds'=>30, 'ExternalAccessTokenVariableID'=>30,
         'ExternalRefreshTokenVariableID'=>31, 'OAuthConnectionIdent'=>'fake/record'];
     public function Create(): void {}
     public function ApplyChanges(): void {}
@@ -76,6 +79,7 @@ class IPSModuleStrict {
     }
     public function GetBuffer($key) { return $this->buffers[$key] ?? ''; }
     public function SetBuffer($key,$v) { $this->buffers[$key] = $v; }
+    public function GetStatus() { return $this->status; }
     public function SetStatus($s) { $this->status = $s; }
     public function SetValue($key,$v) {
         $this->values[$key] = $v;
@@ -230,14 +234,14 @@ $v = viewer();
 $v->properties['AutoRefreshSeconds'] = 0;
 $v->ApplyChanges();
 check($v->status === 102 && !$v->timers['RefreshTimer'] && !$renewals, 'mirror honours disabled auto-refresh');
-// Empty CLI request bodies reach the event handler (400). Unowned paths return 404.
+// Unsigned events are rejected (403). Unowned paths return 404.
 function checkEventRoute(NestCameraViewer $viewer, string $hook, bool $owned): void {
     $_SERVER['REQUEST_URI'] = '/hook/' . $hook . '?fixture=1';
     http_response_code(200);
     ob_start();
     (new ReflectionMethod($viewer, 'ProcessHookData'))->invoke($viewer);
     $body = ob_get_clean();
-    check(http_response_code() === ($owned ? 400 : 404) && $body === ($owned ? 'Missing body' : 'Not found'),
+    check(http_response_code() === ($owned ? 403 : 404) && $body === '',
         'event routing for ' . $viewer->InstanceID . ' at ' . $hook);
 }
 $beforeHooks = $checks;

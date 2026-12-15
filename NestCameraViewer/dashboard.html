@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Google Nest</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f0f5f4;color:#153e41;font:16px/1.5 system-ui,sans-serif}
+main,body>.system-portal-nav{max-width:1130px;margin:auto;padding:clamp(12px,3vw,28px)}
+header,.line,nav{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+h1,h2,p{margin:0}h1{font-size:clamp(28px,4vw,40px);letter-spacing:-1px}h2{font-size:19px}
+nav{justify-content:flex-start;margin:22px 0;gap:6px}a,button{color:#14665e;border:1px solid #bcd5cf;background:white;padding:10px 15px;min-height:44px;border-radius:10px;text-decoration:none;font:inherit;font-weight:600;cursor:pointer}
+nav a[aria-current],button.primary{background:#115f59;color:white}button:disabled{opacity:.55;cursor:default}
+:focus-visible{outline:3px solid #e89128}#cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(285px,100%),1fr));gap:15px}
+article{background:white;border:1px solid #d4e3de;padding:19px;border-radius:16px;display:grid;align-content:start;gap:12px;overflow-wrap:anywhere;min-width:0}
+article a{text-align:center}small,#stamp{color:#496768}strong{font-size:32px}em{font-style:normal;color:#865018;background:#fff3de;font-size:13px;padding:4px 8px;border-radius:8px}
+em.ok{background:#ddf4e7;color:#186545}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow:auto}input{max-width:100%;padding:10px;font:inherit}
+#alert{color:#983822;padding:8px 0}#guide[href=""]{display:none}article.wide{grid-column:1/-1}#filter[hidden]{display:none}
+</style></head>
+<body><main><header><div><h1>Google Nest</h1><p id="stamp" aria-live="polite"></p></div><div class="line">
+<a href="@@guide@@" id="guide">Documentation</a><button id="reload">Refresh</button><button id="language">DE</button></div></header>
+<nav id="tabs"></nav><input id="filter" type="search" hidden><p role="alert" id="alert"></p><section id="cards"></section>
+</main><script nonce="@@nonce@@">
+'use strict';
+const el=id=>document.getElementById(id), tabs={overview:['Overview','Übersicht'],cameras:['Cameras','Kameras'],displays:['Displays','Displays'],thermostats:['Thermostats','Thermostate'],events:['Events','Ereignisse'],diagnostics:['Diagnostics','Diagnose'],admin:['Administration','Verwaltung']};
+let de=navigator.language.startsWith('de'),data,stopped=false;
+const t=(a,b)=>de?b:a,tab=()=>Object.hasOwn(tabs,location.hash.slice(1))?location.hash.slice(1):'overview';
+function add(parent,tag,text='',cls=''){const n=document.createElement(tag);n.textContent=text;n.className=cls;parent.append(n);return n}
+function card(label,wide=false){const c=add(el('cards'),'article','',wide?'wide':'');add(c,'h2',label);return c}
+async function call(action,payload){
+ const opts={cache:'no-store',credentials:'same-origin',redirect:'error'};
+ if(payload)Object.assign(opts,{method:'POST',headers:{'X-Nest-CSRF':data.csrf},body:new URLSearchParams(payload)});
+ const r=await fetch('?action='+action,opts);
+ if(r.status===401){location.reload();throw Error()}
+ if(!r.ok)throw Error();
+ return r.json()
+}
+function warn(){el('alert').textContent=t('Request failed. Check the session, configuration and network.','Anfrage fehlgeschlagen. Sitzung, Einstellungen und Netzwerk prüfen.')}
+function button(c,en,ger,fn){const b=add(c,'button',t(en,ger));b.onclick=async()=>{b.disabled=true;try{await fn()}catch{warn()}finally{b.disabled=false}};return b}
+function render(){
+ const current=tab();el('cards').replaceChildren();el('tabs').replaceChildren();
+ el('filter').hidden=current!=='events';el('filter').placeholder=t('Device or event','Gerät oder Ereignis');
+ el('language').textContent=t('DE','EN');el('guide').textContent=t('Documentation','Dokumentation');el('reload').textContent=t('Refresh','Aktualisieren');
+ document.documentElement.lang=t('en','de');
+ for(const [k,labels] of Object.entries(tabs)){let a=add(el('tabs'),'a',t(...labels));a.href='#'+k;if(k===current)a.setAttribute('aria-current','page')}
+ if(!data)return;
+ const stale=data.stale?t('Check data age','Datenalter prüfen'):t('Last sync','Letzte Synchronisierung');
+ el('stamp').textContent=stale+' · '+(data.updated?new Date(data.updated*1000).toLocaleString():'—');
+ const group=r=>({CAMERA:'cameras',DOORBELL:'cameras',DISPLAY:'displays',THERMOSTAT:'thermostats'})[r.kind];
+ if(current==='overview'){
+  for(const k of ['cameras','displays','thermostats']){
+   const rows=data.rows.filter(r=>group(r)===k),c=card(t(...tabs[k]));
+   add(c,'strong',rows.length);add(c,'small',rows.filter(r=>r.status==='ONLINE').length+' online');
+   add(c,'a',t('View','Anzeigen')).href='#'+k
+  }
+  const c=card(t('Connection','Verbindung'),true);add(c,'p','Symcon · '+data.status+' · '+(data.lastError||t('Google access token expires','Google-Zugriff gültig bis')+' '+(data.expiry||'—')));
+ }else if(current==='events'){
+  for(const e of data.events.filter(e=>(e.label+' '+e.type).toLowerCase().includes(el('filter').value.toLowerCase()))){
+   const c=card(e.label);add(c,'p',e.type);add(c,'small',e.at)
+  }
+ }else if(current==='diagnostics'){
+  const c=card(t('Connection status','Verbindungsstatus'));
+  for(const line of ['Google Nest '+data.version,'Symcon '+data.status,data.lastError,'Pub/Sub · '+(data.eventsConfigured?t('Configured','Eingerichtet'):t('Setup required','Einrichtung erforderlich')),t('Refresh interval','Aktualisierung')+' · '+data.refresh+' s',t('Token expiry','Tokenablauf')+' · '+(data.expiry||'—')]) if(line)add(c,'p',line);
+  const log=card(t('Debug log','Diagnoseprotokoll'));add(log,'pre',data.debug||'—');
+  button(log,'Copy','Kopieren',()=>navigator.clipboard.writeText(data.debug));button(log,'Clear','Leeren',async()=>{await call('clearLog',{});await refresh()});
+ }else if(current==='admin'){
+  const c=card(t('Configuration','Konfiguration'),true);
+  add(c,'p',t('Use the Symcon console to edit devices, link Secrets or authorize Google. Restore disables the module and web access.','Geräte, Secrets und Google-Zugang in der Symcon-Konsole einrichten. Import deaktiviert Modul und Webzugriff.'));
+  add(c,'a',t('Download JSON','JSON herunterladen')).href='?action=export';
+  const file=add(c,'input');file.type='file';file.accept='.json';file.setAttribute('aria-label',t('Configuration file','Konfigurationsdatei'));
+  const preview=add(c,'pre');let reviewed=null;
+  const review=button(c,'Preview changes','Änderungen prüfen',async()=>{
+   reviewed=null;apply.disabled=true;
+   const f=file.files[0];if(!f||f.size>1048576)throw Error();
+   const json=await f.text(),r=await call('preview',{json});
+   if(!r.confirmation)throw Error();
+   preview.textContent=[...r.changed,...r.review].join('\n')||t('No changes','Keine Änderungen');
+   reviewed={json,confirmation:r.confirmation};apply.disabled=false
+  });
+  const apply=button(c,'Apply and disable','Übernehmen und deaktivieren',async()=>{
+   if(!reviewed||!confirm(t('Apply reviewed settings and disable this viewer?','Geprüfte Einstellungen übernehmen und Viewer deaktivieren?')))return;
+   const r=await call('import',reviewed);if(!r.disabled)throw Error();stopped=true;
+   el('cards').replaceChildren();card(t('Imported. Review dependencies in the Symcon console before enabling.','Importiert. Vor Aktivierung die Abhängigkeiten in der Symcon-Konsole prüfen.'),true)
+  });
+  apply.disabled=true;file.onchange=()=>{reviewed=null;preview.textContent='';apply.disabled=true}
+ }else{
+  for(const r of data.rows.filter(r=>group(r)===current)){
+   const c=card(r.label);add(c,'em',r.status,r.status==='ONLINE'?'ok':'');
+   for(const [k,v] of Object.entries(r.values))add(c,'p',k+' · '+v+({Temperature:' °C',Humidity:' %'}[k]||''));
+   if(r.live&&r.status!=='OFFLINE')add(c,'a',t('Open live video','Livebild öffnen')).href='?camera='+encodeURIComponent(r.key);
+  }
+ }
+ if(!el('cards').children.length)card(t('No matching entries','Keine passenden Einträge'),true)
+}
+async function refresh(){if(stopped)return;try{data=await call('state');el('alert').textContent='';render()}catch{data=null;el('cards').replaceChildren();warn()}}
+el('filter').oninput=render;el('language').onclick=()=>{de=!de;render()};el('reload').onclick=refresh;
+window.onhashchange=render;render();refresh();
+setInterval(async()=>{if(stopped)return;if(tab()!=='admin')return refresh();try{data=await call('state')}catch{el('cards').replaceChildren();warn()}},60000);
+</script></body></html>
