@@ -11,7 +11,7 @@ const {chromium}=require('playwright'), fs=require('node:fs'),assert=require('no
   assert.equal(u.host,'fixture.invalid');
   if(u.searchParams.has('camera'))streams++;
   if(u.searchParams.has('action'))return route.fulfill({json:{status:102,version:'2.0.0',updated:1,rows:[
-   {kind:'CAMERA',label:'Pool',key:'abc',live:true,status:'ONLINE',values:{}},
+   {kind:'CAMERA',label:'Pool',key:'abc',live:true,status:'UNKNOWN',values:{}},
    {kind:'CAMERA',label:'Offline',key:'def',live:true,status:'OFFLINE',values:{}},
    {kind:'THERMOSTAT',label:'Dining room',status:'ONLINE',values:{Temperature:21}},
    {kind:'DISPLAY',label:'<b>Display</b>',status:'UNKNOWN',values:{}}],events:[{label:'Pool',type:'Motion',at:'Yesterday'}]}});
@@ -23,7 +23,21 @@ const {chromium}=require('playwright'), fs=require('node:fs'),assert=require('no
  for(const tab of ['Overview','Cameras','Thermostats','Displays','Events','Diagnostics','Administration']){
   await page.locator('nav').getByText(tab,{exact:true}).click();
   await page.locator('nav a[aria-current]').filter({hasText:tab}).waitFor({timeout:2500}).catch(async()=>assert.equal(await page.locator('nav a[aria-current]').innerText(),tab));
-  if(tab==='Cameras')assert.equal(await page.locator('#cards a').count(),1);
+  if(tab==='Overview'){
+   const overview=await page.locator('#cards').innerText();
+   assert(overview.includes('1 offline · 1 without status')&&overview.includes('1 online')&&!overview.includes('0 online'));
+  }
+  if(tab==='Cameras'){
+   assert.equal(await page.locator('#cards a').count(),1);
+   const state=page.locator('#cards em').first();
+   assert.equal(await state.innerText(),'Google did not report connectivity');
+   for(const age of [1000,310000]){
+    await page.evaluate(age=>{for(const key of ['abc','def'])sessionStorage.setItem('nest.played.17.'+key,String(Date.now()-age))},age);
+    await page.locator('#reload').click();
+    await page.getByText(age<300000?'Video played in the last 5 min':'Google did not report connectivity',{exact:true}).waitFor({timeout:3000});
+    assert.equal(await page.locator('#cards em').last().innerText(),'Offline');
+   }
+  }
   if(tab==='Displays')assert.equal(await page.locator('#cards b').count(),0);
   if(tab==='Administration')assert.equal(await page.getByText('Apply and disable').isDisabled(),true);
   assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),tab+' width '+width);

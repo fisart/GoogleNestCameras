@@ -6,7 +6,8 @@ const PORTAL_GUID = '{922E5A10-A048-463D-A973-97B4BBD9096B}';
 const VAULT_GUID = '{7C5A3841-3F7B-4D2A-9E1C-5B6D8F9A0E12}';
 const HOOK_GUID = '{015A6EB8-D6E5-4B93-B496-0D3F77AE9FE1}';
 function IPS_InstanceExists($id) { return isset($GLOBALS['native'][$id]); }
-function IPS_GetInstance($id) { return ['ModuleInfo' => ['ModuleID'=>$GLOBALS['native'][$id]['guid'], 'ModuleName'=>$GLOBALS['native'][$id]['name'] ?? 'SystemPortal']]; }
+function IPS_GetInstance($id) { return ['InstanceStatus'=>$GLOBALS['native'][$id]['status']??102,'ModuleInfo' => ['ModuleID'=>$GLOBALS['native'][$id]['guid'], 'ModuleName'=>$GLOBALS['native'][$id]['name'] ?? 'SystemPortal']]; }
+function IPS_HasChanges($id) { return $GLOBALS['native'][$id]['pending']??false; }
 function IPS_GetProperty($id,$key) { if (!array_key_exists($key,$GLOBALS['native'][$id]['props'])) throw new RuntimeException('Missing property'); return $GLOBALS['native'][$id]['props'][$key]; }
 function IPS_GetInstanceListByModuleID($guid) { return array_keys(array_filter($GLOBALS['native'], static fn($row) => $row['guid'] === $guid)); }
 function baseline(): void {
@@ -68,4 +69,28 @@ foreach (['{"ok":true,"html":"<html><body>data</body></html>"}','<div>AJAX conte
 baseline();unset($GLOBALS['native'][43]);$out=AFSystemPortalNavigationV1::inject('<html><body><h1>Page</h1></body></html>',7);
 expect(str_contains($out,'disabled title=') && !str_contains($out,'href='),'Unavailable portal is disabled, never guessed');
 expect(!str_contains($out,'history.back') && !str_contains($out,'javascript:'),'No history or executable navigation fallback');
+if (!function_exists('SEC_GetReplacementInfo')) {
+ function SEC_GetReplacementInfo($id) { return json_encode($GLOBALS['binding']); }
+}
+baseline();
+$GLOBALS['binding']=['engine'=>'native-only','ready'=>true,'backend'=>12];
+$GLOBALS['native'][7]['props']['PortalEnabled']=false;
+$GLOBALS['native'][12]=['guid'=>'{52165EDD-B2C0-40EC-8A59-42A97319B6E2}','props'=>['Enabled'=>true,'AdminOrigin'=>'https://test.example:46910','FrontendInstanceID'=>13]];
+$GLOBALS['native'][13]=['guid'=>'{8D6AE8F7-EA3A-4513-AA14-C3F9613B0E83}','props'=>['Enabled'=>true,'AdminOrigin'=>'https://test.example:46910/','BackendInstanceID'=>12]];
+foreach ([12,7,0] as $selection) {
+ $GLOBALS['native'][43]['props']['VaultInstanceID']=$selection;
+ foreach ([7,12] as $source) expect(AFSystemPortalNavigationV1::path($source)==='/hook/portal','Native match');
+}
+$GLOBALS['native'][43]['props']['VaultInstanceID']=12;
+$good=$GLOBALS['native'];
+foreach ([[13,'BackendInstanceID',14],[13,'Enabled',false],[12,'Enabled',false],[13,'AdminOrigin','https://other.example'],[12,'AdminOrigin','http://test.example:46910']] as [$id,$name,$value]) {
+ $GLOBALS['native']=$good;$GLOBALS['native'][$id]['props'][$name]=$value;
+ expect(AFSystemPortalNavigationV1::path(7)==='','Refuse incompatible binding');
+}
+foreach ([7,12,13,43] as $id) {
+ $GLOBALS['native']=$good;$GLOBALS['native'][$id]['pending']=true;
+ expect(AFSystemPortalNavigationV1::path(7)==='','Reject pending settings');
+}
+$GLOBALS['native']=$good;$GLOBALS['binding']['ready']=false;
+expect(AFSystemPortalNavigationV1::path(7)==='','Refuse unavailable adapter');
 echo "System Portal navigation: $count assertions passed.\n";

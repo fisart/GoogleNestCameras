@@ -34,6 +34,18 @@ async function call(action,payload){
 }
 function warn(){el('alert').textContent=t('Request failed. Check the session, configuration and network.','Anfrage fehlgeschlagen. Sitzung, Einstellungen und Netzwerk prüfen.')}
 function button(c,en,ger,fn){const b=add(c,'button',t(en,ger));b.onclick=async()=>{b.disabled=true;try{await fn()}catch{warn()}finally{b.disabled=false}};return b}
+function connectivity(r){
+ if(r.status==='OFFLINE')return 'offline';
+ if(r.status==='ONLINE')return 'online';
+ if(r.live&&r.key){
+  const instance=location.pathname.match(/\/google_nest_(\d+)$/)?.[1];
+  try{
+   const age=Date.now()-Number(sessionStorage.getItem('nest.played.'+instance+'.'+r.key));
+   if(age>=0&&age<300000)return 'played';
+  }catch{}
+ }
+ return 'unreported';
+}
 function render(){
  const current=tab();el('cards').replaceChildren();el('tabs').replaceChildren();
  el('filter').hidden=current!=='events';el('filter').placeholder=t('Device or event','Gerät oder Ereignis');
@@ -44,10 +56,15 @@ function render(){
  const stale=data.stale?t('Check data age','Datenalter prüfen'):t('Last sync','Letzte Synchronisierung');
  el('stamp').textContent=stale+' · '+(data.updated?new Date(data.updated*1000).toLocaleString():'—');
  const group=r=>({CAMERA:'cameras',DOORBELL:'cameras',DISPLAY:'displays',THERMOSTAT:'thermostats'})[r.kind];
+ const labels={online:'Online',offline:'Offline',played:t('Video played in the last 5 min','Video in den letzten 5 Min. abgespielt'),unreported:t('Google did not report connectivity','Google meldet keinen Verbindungsstatus')};
  if(current==='overview'){
   for(const k of ['cameras','displays','thermostats']){
    const rows=data.rows.filter(r=>group(r)===k),c=card(t(...tabs[k]));
-   add(c,'strong',rows.length);add(c,'small',rows.filter(r=>r.status==='ONLINE').length+' online');
+   add(c,'strong',rows.length);
+   const counts={online:0,offline:0,played:0,unreported:0};
+   for(const row of rows)counts[connectivity(row)]++;
+   const summary={online:'online',offline:'offline',played:t('played recently','kürzlich abgespielt'),unreported:t('without status','ohne Status')};
+   add(c,'small',Object.keys(counts).filter(s=>counts[s]).map(s=>counts[s]+' '+summary[s]).join(' · '));
    add(c,'a',t('View','Anzeigen')).href='#'+k
   }
   const c=card(t('Connection','Verbindung'),true);add(c,'p','Symcon · '+data.status+' · '+(data.lastError||t('Google access token expires','Google-Zugriff gültig bis')+' '+(data.expiry||'—')));
@@ -82,7 +99,7 @@ function render(){
   apply.disabled=true;file.onchange=()=>{reviewed=null;preview.textContent='';apply.disabled=true}
  }else{
   for(const r of data.rows.filter(r=>group(r)===current)){
-   const c=card(r.label);add(c,'em',r.status,r.status==='ONLINE'?'ok':'');
+   const c=card(r.label),state=connectivity(r);add(c,'em',labels[state],state==='online'||state==='played'?'ok':'');
    for(const [k,v] of Object.entries(r.values))add(c,'p',k+' · '+v+({Temperature:' °C',Humidity:' %'}[k]||''));
    if(r.live&&r.status!=='OFFLINE')add(c,'a',t('Open live video','Livebild öffnen')).href='?camera='+encodeURIComponent(r.key);
   }

@@ -5,11 +5,12 @@ require_once __DIR__ . '/../.libs/SystemPortalNavigation.php';
 require_once __DIR__.'/Security.php';
 require_once __DIR__.'/Configuration.php';
 require_once __DIR__.'/Dashboard.php';
+require_once __DIR__.'/WebHooks.php';
 
 
 class NestCameraViewer extends IPSModuleStrict
 {
-    use NestSecurity, NestConfiguration, NestDashboard;
+    use NestSecurity, NestConfiguration, NestDashboard, NestWebHooks;
 
     private const STATUS_CREATING = 101;
     private const STATUS_ACTIVE = 102;
@@ -79,6 +80,8 @@ class NestCameraViewer extends IPSModuleStrict
         $this->RegisterPropertyString('ManualEventDeviceMappings', '[]');
         $this->RegisterMessage(0, IPS_KERNELMESSAGE);
         $this->RegisterTimer('StartupTimer', 0, 'NESTCAM_RetryStartup($_IPS[\'TARGET\']);');
+        $this->RegisterTimer('HookTimer', 0, 'NESTCAM_SyncWebHooks($_IPS[\'TARGET\']);');
+        $this->RegisterAttributeString('ManagedHookPaths', '[]');
         $this->RegisterTimer('RefreshTimer', 0, 'NESTCAM_AutoRefresh($_IPS[\'TARGET\']);');
         $this->RegisterTimer('PulseResetTimer', 0, 'NESTCAM_ProcessPulseReset($_IPS[\'TARGET\']);');
         // Attributes
@@ -127,6 +130,7 @@ class NestCameraViewer extends IPSModuleStrict
 
         $this->SetTimerInterval('RefreshTimer', 0);
         $this->SetTimerInterval('StartupTimer', 0);
+        $this->SetTimerInterval('HookTimer', 0);
         $this->SetBuffer('CsrfKey',bin2hex(random_bytes(32)));
         if (!$this->ReadPropertyBoolean('Debug')) $this->SetBuffer('NestLog','');
         if (!$this->ReadPropertyBoolean('Enabled')) {
@@ -136,6 +140,7 @@ class NestCameraViewer extends IPSModuleStrict
             $this->WriteAttributeString('CachedDevicesJson','[]');
             $this->SetBuffer('LastSync','');
             $this->SetValue('StreamStatus','Disabled');
+            $this->SetTimerInterval('HookTimer', 100);
             $this->SetStatus(104);
             return;
         }
@@ -238,15 +243,6 @@ class NestCameraViewer extends IPSModuleStrict
             return;
         }
 
-        if ($this->ReadPropertyBoolean('WebEnabled')) {
-            $dashboard=$this->dashboardHook();
-            if (!$this->routeAvailable($dashboard) || !$this->RegisterHook($dashboard)) {
-                $this->SetValue('StreamStatus','Dashboard hook conflict');
-                $this->SetStatus(self::STATUS_GOOGLE_ERROR);
-                return;
-            }
-            $this->SetBuffer('RegisteredDashboard',$dashboard);
-        }
         $hookName = $this->NormalizeHookName($this->ReadPropertyString('HookName'));
         $oldHookName = $this->ReadAttributeString('RegisteredHookName');
 
@@ -258,27 +254,11 @@ class NestCameraViewer extends IPSModuleStrict
         if ($this->ReadAttributeBoolean('UseInstanceEventHook')) {
             $eventHookName .= '_' . $this->InstanceID;
         }
-        if ($this->routeAvailable($eventHookName) && $this->RegisterHook($eventHookName)) {
-            $this->SetBuffer('RegisteredEventHookName', $eventHookName);
-        } else {
-            $this->SetBuffer('RegisteredEventHookName', '');
-            $this->LogMessage('Google event webhook registration failed: ' . $eventHookName, KL_MESSAGE);
-        }
-
-        if ($oldHookName !== '' && $oldHookName !== $hookName) {
-            $this->UnregisterHook($oldHookName);
-        }
-
-        if ($hookName !== '') {
-            if (!$this->routeAvailable($hookName) || !$this->RegisterHook($hookName)) {
-                $this->SetStatus(self::STATUS_GOOGLE_ERROR);
-                $this->SetValue('StreamStatus','Viewer hook conflict');
-                return;
-            }
-            $this->WriteAttributeString('RegisteredHookName', $hookName);
-        }
-
+        $this->SetBuffer('RegisteredEventHookName', $eventHookName);
+        $this->WriteAttributeString('RegisteredHookName', $hookName);
         $this->UnregisterGeneratedCameraHooks();
+        // Apply WebHook Control only after this instance has finished applying its own settings.
+        $this->SetTimerInterval('HookTimer', 100);
 
         $vaultID = $this->ReadPropertyInteger('VaultInstanceID');
         if ($vaultID <= 0) {
@@ -386,21 +366,13 @@ class NestCameraViewer extends IPSModuleStrict
     {
         $this->SetTimerInterval('RefreshTimer', 0);
 
-        $eventHookName = $this->GetBuffer('RegisteredEventHookName');
-        if ($eventHookName !== '') {
-            $this->UnregisterHook($eventHookName);
-            $this->SetBuffer('RegisteredEventHookName', '');
+        $this->SetTimerInterval('HookTimer', 0);
+        if (IPS_GetKernelRunlevel() === KR_READY && !IPS_InstanceExists($this->InstanceID)) {
+            try { $this->reconcileHooks([]); }
+            catch (Throwable $e) { $this->LogMessage('Check WebHook Control after Nest removal.', KL_MESSAGE); }
         }
+        $this->SetBuffer('RegisteredEventHookName', '');
         $this->SetTimerInterval('PulseResetTimer', 0);
-        $registeredHookName = $this->ReadAttributeString('RegisteredHookName');
-        if (is_string($registeredHookName) && $registeredHookName !== '') {
-            $this->UnregisterHook($registeredHookName);
-            $this->WriteAttributeString('RegisteredHookName', '');
-        }
-
-        $this->UnregisterGeneratedCameraHooks();
-
-        if ($this->GetBuffer('RegisteredDashboard')===$this->dashboardHook()) $this->UnregisterHook($this->dashboardHook());
         parent::Destroy();
     }
 
@@ -3589,6 +3561,7 @@ class NestCameraViewer extends IPSModuleStrict
         if ($selectedDeviceName!=='__ALL__' && !isset($this->cameras($devices)[$selectedDeviceName]))
             return $this->BuildPlaceholderHtml('Choose an available camera.');
         $deviceJSON=json_encode($selectedDeviceName,JSON_HEX_TAG | JSON_HEX_APOS | JSON_THROW_ON_ERROR);
+        $playbackKey = 'nest.played.'.$this->InstanceID.'.'.hash('sha256', $selectedDeviceName);
         $csrf=$this->csrf(intdiv(time(),1800));
         $allMode = ($selectedDeviceName === '__ALL__');
         $cameraLinksHtml = '';
@@ -3674,6 +3647,11 @@ class NestCameraViewer extends IPSModuleStrict
         const allMode = selectedDeviceName === '__ALL__';
 
         const videoEl = document.getElementById('video');
+        // Remember a decoded frame in this tab only. No stream or device identifier is stored.
+        if (!allMode) videoEl.addEventListener('playing', () => {
+          if (!videoEl.videoWidth || !videoEl.videoHeight) return;
+          try { sessionStorage.setItem('{$playbackKey}', String(Date.now())); } catch {}
+        });
         const debugBox = document.getElementById('debugBox');
 
         if (allMode) {
@@ -4060,17 +4038,6 @@ HTML;
     //ttt
     private function UnregisterGeneratedCameraHooks(): void
     {
-        $registered = json_decode($this->ReadAttributeString('RegisteredCameraHooksJson'), true);
-        if (!is_array($registered)) {
-            $registered = [];
-        }
-
-        foreach ($registered as $hookName) {
-            if (is_string($hookName) && $hookName !== '') {
-                $this->UnregisterHook($hookName);
-            }
-        }
-
         $this->WriteAttributeString('RegisteredCameraHooksJson', '[]');
         $this->WriteAttributeString('HookDeviceMapJson', '{}');
     }
@@ -4088,7 +4055,7 @@ HTML;
 
             $hookName = $this->NormalizeCameraHookName($label);
             if (isset($hookDeviceMap[$hookName]) || in_array($hookName,[$this->dashboardHook(),$this->GetBuffer('RegisteredEventHookName'),$this->ReadAttributeString('RegisteredHookName')],true)
-                || !$this->routeAvailable($hookName) || !$this->RegisterHook($hookName)) continue;
+                || !$this->routeAvailable($hookName)) continue;
 
             $registeredHooks[] = $hookName;
             $hookDeviceMap[$hookName] = $deviceName;
@@ -4096,6 +4063,7 @@ HTML;
 
         $this->WriteAttributeString('RegisteredCameraHooksJson', json_encode($registeredHooks));
         $this->WriteAttributeString('HookDeviceMapJson', json_encode($hookDeviceMap));
+        $this->SetTimerInterval('HookTimer', 100);
     }
 
     private function SendJson(array $payload, int $httpCode = 200): void
