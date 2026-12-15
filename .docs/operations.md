@@ -1,6 +1,6 @@
-# Google Nest 2.0 · installation and recovery
+# Google Nest 2.1 · installation and recovery
 
-Version 2.0.2, build 8. Use IP-Symcon Module Control with the approved merged revision of fisart/GoogleNestCameras. Keep the existing library, module GUID, NESTCAM prefix and instance IDs. Update Portal and Dokumentation separately. Keep the current encrypted recovery generation and vault recovery copy before changes.
+Version 2.1.0, build 9. Use IP-Symcon Module Control with the approved merged revision of fisart/GoogleNestCameras. Keep the existing library, module GUID, NESTCAM prefix and instance IDs. Update Portal and Dokumentation separately. Keep the current encrypted recovery generation and vault recovery copy before changes.
 
 ### User-defined hooks and camera status
 
@@ -20,7 +20,7 @@ System Portal → authenticated Nest dashboard → selected WebRTC viewer → Go
 2. In native Secrets create a Global GoogleNest record with the ClientSecret field. Put its path in GlobalClientRecord. In the server-local record specified by OAuthConnectionIdent save the connection name, Device Access project ID, enterprise ID, OAuth client ID, redirect URI and SDM scope. An existing Local ClientSecret reference to Global also works. Never paste credentials into the configuration JSON.
 3. Select an enabled native backend with a bound frontend on your trusted HTTPS origin. A native-only compatibility adapter may remain selected during migration. Select the Portal, documentation and central backup instances. Use one token master per independent authorization. Assign a unique base viewer hook. Keep debug disabled normally.
 4. Generate the authorization URL in the Symcon console. Complete Google sign-in and consent personally. Paste the full returned HTTPS URL into the matching instance promptly, apply the setting and exchange it once. The v2 flow verifies state, stores new grants locally in Secrets, clears the spent redirect and reapplies. A fresh grant is required when the project, client or installation changes.
-5. Discover devices and select Pool by its stable device identity. Review room names, visibility and event mappings before enabling automation. Confirm live playback from a signed-in browser. No thermostat command is available from this dashboard.
+5. Discover devices and select Pool by its stable device identity. Review room names, visibility and event mappings before enabling automation. Confirm live playback from a signed-in browser. A Test viewer can operate real equipment. Verify the thermostat display without pressing Apply.
 6. For Pub/Sub select authenticated push with a dedicated service account. Set EventAudience to the exact configured audience and EventServiceAccount to the exact sender email. Ensure the reverse proxy preserves Authorization and the runtime supports OpenSSL and verified HTTPS. Unconfigured or unsigned pushes are rejected. Preserve the old subscription until a signed test succeeds. New viewers use /hook/webhook_for_google_events_<id>. Existing legacy owners can retain /hook/webhook_for_google_events.
 
 ## Using the dashboard
@@ -28,6 +28,20 @@ System Portal → authenticated Nest dashboard → selected WebRTC viewer → Go
 Open Portal → Smart Home → Google Nest. Cameras & clips opens the Cameras tab. The protected address is /hook/google_nest_<id>. The viewer hook and previously generated individual camera links also require a passkey session. Use the browser video controls for fullscreen. Device preferences control presentation only. Hiding a device is not an access restriction.
 
 Overview reports device counts and the last synchronization. Cameras opens one selected stream. Displays and Thermostats show reported capabilities and measurements. Unknown connectivity means the trait was unavailable. Events filters the last 100 recognized notifications. Diagnostics reports the registered build, token expiry, refresh interval, event settings and a bounded 16 KB diagnostic log. Copy or clear it there. Administration downloads JSON and previews restores. Language switches between English and German. The refresh button reads the current cache. Use Refresh Google SDM devices in the console for a fresh Google request.
+
+## Thermostat controls
+
+Open Portal → Smart Home → Google Nest → Thermostats. Check the room, current temperature, humidity, operating mode and target. The fan timer is separate from automatic heating or cooling. All users with access to this protected dashboard can operate its visible supported thermostats.
+
+1. Choose Temperature, Mode, Eco or Fan. Each section has its own draft. Switching sections or refreshing discards that draft.
+2. Choose a supported setting and review the room and proposed value above **Apply**. The German interface uses **Übernehmen**. Applying a change on Test can affect the same physical device as Google Home.
+3. Wait for Google confirmation before making another change. A concurrent change cancels the request. If Google rejects it, check permissions and supported settings. If confirmation is missing, check Google Home before retrying. The module never retries a command automatically.
+
+Heat and Cool adjust one target. Heat / Cool adjusts both limits together, with heating below cooling. The dashboard uses Celsius, 0.5 °C adjustments and a 9–32 °C input range. Google can enforce tighter limits. Switch Eco off before adjusting mode or temperature. Select an active mode before enabling Eco. Start a supported fan timer for 15, 30, 60 or 120 minutes, or stop an active timer.
+
+An offline device, missing connectivity, an inactive viewer or stale discovery data disables controls. Refresh the Google device list in the console if needed. The browser checks your passkey session and uses a same-origin request with a session token. The server checks the current device with Google before submitting one allowed command, then reads it again to confirm the result. The backup format and user-defined hooks are unchanged.
+
+For offline verification run `php -n .tests/thermostat.php` and `node .tests/thermostat.cjs` with Playwright and Chromium installed. Both use simulations. See [Google thermostat capabilities](https://developers.google.com/nest/device-access/api/thermostat).
 
 ## Security and migration
 

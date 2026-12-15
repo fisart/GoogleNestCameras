@@ -13,6 +13,19 @@ article{background:white;border:1px solid #d4e3de;padding:19px;border-radius:16p
 article a{text-align:center}small,#stamp{color:#496768}strong{font-size:32px}em{font-style:normal;color:#865018;background:#fff3de;font-size:13px;padding:4px 8px;border-radius:8px}
 em.ok{background:#ddf4e7;color:#186545}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow:auto}input{max-width:100%;padding:10px;font:inherit}
 #alert{color:#983822;padding:8px 0}#guide[href=""]{display:none}article.wide{grid-column:1/-1;grid-template-columns:minmax(0,1fr)}article input[type=file]{min-width:0;width:100%}#filter[hidden]{display:none}
+.climate{grid-template-columns:minmax(0,1fr);gap:16px}
+.climate .reading{background:#edf6f4;padding:14px;border-radius:12px;display:grid;gap:4px}
+.climate .choices{display:flex;gap:6px;flex-wrap:wrap}
+.climate .choices button{font-size:15px;padding:8px 12px}
+.climate button[aria-pressed=true]{background:#d5efea;border-color:#14665e;color:#0a4944}
+.climate fieldset{display:grid;min-width:0;gap:12px;padding:0;border:0;margin:0}
+.climate fieldset:disabled{opacity:.65}
+.climate .step{display:grid;grid-template-columns:48px 1fr 48px;align-items:center;gap:6px;text-align:center}
+.step output{font-size:24px;font-weight:600;font-variant-numeric:tabular-nums}
+.climate .editor{display:grid;gap:10px;border-top:1px solid #d4e3de;padding-top:12px}
+.climate [role=status]{color:#115f59;font-weight:600}
+.climate [role=status].notice{color:#8b431e}
+.climate [role=status]:empty{display:none}
 </style></head>
 <body><main><header><div><h1>Google Nest</h1><p id="stamp" aria-live="polite"></p></div><div class="line">
 <a href="@@guide@@" id="guide">Documentation</a><button id="reload">Refresh</button><button id="language">DE</button></div></header>
@@ -46,7 +59,103 @@ function connectivity(r){
  }
  return 'unreported';
 }
+let climateBusy=false,climateEdit=false,climateMessage=null;
+function thermostatCard(c,r){
+ c.classList.add('climate');
+ const s=r.controls,v=r.values;
+ const labels={HEAT:t('Heat','Heizen'),COOL:t('Cool','Kühlen'),HEATCOOL:t('Heat / Cool','Heizen / Kühlen'),OFF:t('Off','Aus'),MANUAL_ECO:t('Eco on','Eco ein'),ON:t('On','Ein')};
+ const hvac={HEATING:t('Heating','Heizt'),COOLING:t('Cooling','Kühlt'),OFF:t('Idle','Inaktiv')};
+ const temp=x=>Number.isFinite(x)?x.toLocaleString(de?'de-DE':'en-US',{maximumFractionDigits:2})+' °C':'—';
+ const reading=add(c,'div','','reading');
+ const room=add(reading,'div','','line');
+ add(room,'strong',temp(v.Temperature));
+ if(v.Humidity!=null)add(room,'span',t('Humidity','Luftfeuchte')+' '+v.Humidity+' %');
+ add(reading,'p',[labels[s.mode],hvac[v.ThermostatHvac],s.eco==='MANUAL_ECO'?labels.MANUAL_ECO:''].filter(Boolean).join(' · '));
+ const values=[s.heat,s.cool].filter(Number.isFinite).map(temp);
+ if(values.length)add(reading,'p',t('Target','Sollwert')+' · '+values.join(' – '));
+ if(s.fan)add(reading,'p',t('Fan timer','Lüftertimer')+' · '+(labels[s.fan]||'—')+(s.fan==='ON'&&s.until?' · '+new Date(s.until).toLocaleTimeString():''));
+ const note=add(c,'p');note.setAttribute('role','status');
+ if(climateMessage?.key===r.key){
+  const messages={
+   confirmed:['Google confirmed the change.','Google hat die Änderung bestätigt.'],
+   changed:['Settings changed elsewhere. Review the new values. Nothing was sent.','Einstellungen wurden geändert. Neue Werte prüfen. Nichts gesendet.'],
+   blocked:['Unable to verify this request. Check the device and refresh.','Anfrage nicht verifizierbar. Gerät prüfen und aktualisieren.'],
+   rejected:['Google rejected the change. Check settings and permissions.','Google hat die Änderung abgelehnt. Einstellungen und Berechtigungen prüfen.'],
+   unconfirmed:['Change unconfirmed. Check Google Home before trying again.','Änderung unbestätigt. Vor erneutem Versuch Google Home prüfen.']
+  };
+  note.textContent=t(...(messages[climateMessage.result]||messages.unconfirmed));
+  if(climateMessage.result!=='confirmed')note.className='notice';
+ }
+ const offline=t('Controls unavailable. Check the connection and last sync.','Steuerung nicht verfügbar. Verbindung und letzte Synchronisierung prüfen.');
+ const remaining=(r.validFor||0)*1000-(Date.now()-data.received);
+ if(r.status!=='ONLINE'||data.stale||data.status!==102||remaining<=0||!s.modes.includes(s.mode)){add(c,'small',offline);return}
+ const fields=add(c,'fieldset');fields.disabled=climateBusy;
+ const groups=add(fields,'div','','choices'),editor=add(fields,'div','','editor');
+ const kinds={},eco=s.eco==='MANUAL_ECO',keys=s.mode==='HEATCOOL'?['heat','cool']:s.mode==='HEAT'?['heat']:['cool'];
+ if(!eco&&s.mode!=='OFF'&&keys.every(k=>Number.isFinite(s[k])))kinds.target=t('Temperature','Temperatur');
+ if(!eco&&s.modes.length>1)kinds.mode=t('Mode','Betriebsart');
+ if(s.ecoModes.includes(s.eco)&&s.ecoModes.length>1&&(eco||s.mode!=='OFF'))kinds.eco='Eco';
+ if(['ON','OFF'].includes(s.fan))kinds.fan=t('Fan','Lüfter');
+ if(!Object.keys(kinds).length){fields.remove();return}
+ if(eco)add(c,'small',t('Turn Eco off before changing mode or temperature.','Vor dem Ändern von Betriebsart oder Temperatur Eco ausschalten.'));
+ const preview=add(fields,'small');preview.setAttribute('aria-live','polite');
+ const apply=add(fields,'button',t('Apply','Übernehmen'),'primary');
+ let pending=null;
+ function edit(op){
+  editor.replaceChildren();pending=null;apply.disabled=true;preview.textContent='';
+  for(const b of groups.children)b.setAttribute('aria-pressed',String(b.dataset.op===op));
+  const draft={operation:op};
+  function propose(description,changed){
+   pending=changed?draft:null;apply.disabled=!changed;
+   preview.textContent=changed?r.label+' · '+description:t('Choose a change, then apply.','Änderung auswählen und übernehmen.');
+   climateEdit=!!document.querySelector('.climate .primary:not(:disabled)');
+  }
+  propose('',false);
+  if(op==='target'){
+   for(const key of keys){
+    const label=labels[key.toUpperCase()];
+    add(editor,'small',label);
+    const step=add(editor,'div','','step'),minus=add(step,'button','−'),out=add(step,'output'),plus=add(step,'button','+');
+    draft[key]=s[key];out.textContent=temp(s[key]);
+    function update(delta){
+     draft[key]=Math.round((draft[key]+delta)*10)/10;out.textContent=temp(draft[key]);
+     minus.disabled=draft[key]-.5<9;plus.disabled=draft[key]+.5>32;
+     propose(keys.map(k=>labels[k.toUpperCase()]+' '+temp(draft[k])).join(' · '),keys.some(k=>draft[k]!==s[k]));
+     if(keys.length===2&&draft.heat>=draft.cool){pending=null;apply.disabled=true;preview.textContent=t('Heating must be below cooling.','Heizwert muss unter dem Kühlwert liegen.')}
+    }
+    minus.disabled=s[key]-.5<9;plus.disabled=s[key]+.5>32;
+    minus.setAttribute('aria-label',label+' − 0.5 °C');plus.setAttribute('aria-label',label+' + 0.5 °C');
+    minus.onclick=()=>update(-.5);plus.onclick=()=>update(.5);
+   }
+  }else{
+   const values=op==='mode'?s.modes:op==='eco'?s.ecoModes:s.fan==='ON'?['OFF']:['15','30','60','120'];
+   const options=add(editor,'div','','choices');
+   for(const value of values){
+    const label=labels[value]||value+' min',b=add(options,'button',label);
+    b.setAttribute('aria-pressed',String(value===s[op]));
+    b.onclick=()=>{
+     for(const item of options.children)item.setAttribute('aria-pressed',String(item===b));
+     draft.value=value;propose(kinds[op]+' · '+label,value!==s[op]);
+    };
+   }
+  }
+ }
+ for(const [op,label] of Object.entries(kinds)){
+  const b=add(groups,'button',label);b.dataset.op=op;b.onclick=()=>edit(op);
+ }
+ edit(Object.keys(kinds)[0]);
+ apply.onclick=async()=>{
+  if(climateBusy||!pending||fields.disabled)return;
+  climateBusy=true;fields.disabled=true;climateEdit=false;
+  note.textContent=t('Checking with Google…','Google wird abgefragt…');
+  let result='unconfirmed';
+  try{result=(await call('thermostat',{...pending,key:r.key,revision:s.revision})).result} catch{}
+  climateMessage={key:r.key,result};climateBusy=false;await refresh();
+ };
+ setTimeout(()=>{if(fields.isConnected){fields.disabled=true;preview.textContent=offline;climateEdit=false}},remaining);
+}
 function render(){
+ climateEdit=false;
  const current=tab();el('cards').replaceChildren();el('tabs').replaceChildren();
  el('filter').hidden=current!=='events';el('filter').placeholder=t('Device or event','Gerät oder Ereignis');
  el('language').textContent=t('DE','EN');el('guide').textContent=t('Documentation','Dokumentation');el('reload').textContent=t('Refresh','Aktualisieren');
@@ -100,14 +209,15 @@ function render(){
  }else{
   for(const r of data.rows.filter(r=>group(r)===current)){
    const c=card(r.label),state=connectivity(r);add(c,'em',labels[state],state==='online'||state==='played'?'ok':'');
+   if(current==='thermostats'&&r.controls){thermostatCard(c,r);continue}
    for(const [k,v] of Object.entries(r.values))add(c,'p',k+' · '+v+({Temperature:' °C',Humidity:' %'}[k]||''));
    if(r.live&&r.status!=='OFFLINE')add(c,'a',t('Open live video','Livebild öffnen')).href='?camera='+encodeURIComponent(r.key);
   }
  }
  if(!el('cards').children.length)card(t('No matching entries','Keine passenden Einträge'),true)
 }
-async function refresh(){if(stopped)return;try{data=await call('state');el('alert').textContent='';render()}catch{data=null;el('cards').replaceChildren();warn()}}
+async function refresh(){if(stopped||climateBusy)return;try{data=await call('state');data.received=Date.now();el('alert').textContent='';render()}catch{data=null;el('cards').replaceChildren();warn()}}
 el('filter').oninput=render;el('language').onclick=()=>{de=!de;render()};el('reload').onclick=refresh;
 window.onhashchange=render;render();refresh();
-setInterval(async()=>{if(stopped)return;if(tab()!=='admin')return refresh();try{data=await call('state')}catch{el('cards').replaceChildren();warn()}},60000);
+setInterval(async()=>{if(stopped||climateBusy||climateEdit)return;if(tab()!=='admin')return refresh();try{data=await call('state');data.received=Date.now()}catch{el('cards').replaceChildren();warn()}},60000);
 </script></body></html>
