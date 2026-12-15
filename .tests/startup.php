@@ -13,7 +13,17 @@ function check(bool $ok, string $why): void {
     if (!$ok) throw new RuntimeException($why);
     ++$GLOBALS['checks'];
 }
-function IPS_HasChanges($id){return false;}
+$registry=[];$internal=[];$writes=0;$locked=false;$dirty=false;
+function IPS_HasChanges($id){return $id===10 && $GLOBALS['dirty'];}
+function IPS_SemaphoreEnter($name,$ms){return !$GLOBALS['locked'];}
+function IPS_SemaphoreLeave($name){}
+function IPS_GetConfigurationForm($id){return json_encode(['actions'=>[['name'=>'InternalHooks','values'=>$GLOBALS['internal']]]]);}
+function IPS_SetProperty($id,$key,$value){
+    check($id===10 && $key==='Hooks' && !$GLOBALS['dirty'],'unexpected registry write');
+    $GLOBALS['registry']=json_decode($value,true,32,JSON_THROW_ON_ERROR);
+}
+function IPS_ApplyChanges($id){check($id===10,'wrong control');++$GLOBALS['writes'];}
+function ownedHooks($id){return array_values(array_map(fn($r)=>substr($r['Hook'],6),array_filter($GLOBALS['registry'],fn($r)=>$r['TargetID']===$id)));}
 function IPS_GetInstanceListByModuleID($module){return [10];}
 function IPS_GetKernelRunlevel() { return $GLOBALS['level']; }
 function IPS_InstanceExists($id) { return in_array($id, [10, 11], true); }
@@ -22,7 +32,7 @@ function IPS_GetInstance($id) {
     return ['InstanceStatus' => $GLOBALS['status'][$id], 'ModuleInfo' => ['ModuleID' => $GLOBALS['types'][$id] ?? $type]];
 }
 function IPS_GetProperty($id, $name) {
-    if ($name==='Hooks') return '[]';
+    if ($name==='Hooks') return json_encode($GLOBALS['registry']);
     check($id === 10 && $name === 'NativeBackendInstanceID', 'unexpected property');
     return $GLOBALS['backend'];
 }
@@ -95,14 +105,14 @@ class IPSModuleStrict {
     public function RegisterAttributeBoolean($key,$default) { $this->attributes[$key] ??= $default; }
     public function ReadAttributeBoolean($key) { return $this->attributes[$key]; }
     public function WriteAttributeBoolean($key,$v) { $this->attributes[$key] = $v; }
-    public array $registered = [], $removed = [];
-    public string $rejectHook = '';
-    public function RegisterHook($hook) {
-        if ($hook === $this->rejectHook) return false;
-        $this->registered[] = $hook;
-        return true;
+    public function UnregisterHook($hook) {
+        foreach ($GLOBALS['internal'] as $key=>$row) {
+            if ($row['Hook']===$hook && $row['TargetID']===$this->InstanceID) {
+                unset($GLOBALS['internal'][$key]);return true;
+            }
+        }
+        throw new RuntimeException('Unexpected internal hook removal');
     }
-    public function UnregisterHook($hook) { $this->removed[] = $hook; }
     public function Destroy(): void {}
     public function LogMessage(...$args) {}
     public function __call($name,$args) {
@@ -241,51 +251,83 @@ function checkEventRoute(NestCameraViewer $viewer, string $hook, bool $owned): v
     ob_start();
     (new ReflectionMethod($viewer, 'ProcessHookData'))->invoke($viewer);
     $body = ob_get_clean();
-    check(http_response_code() === ($owned ? 403 : 404) && $body === '',
+    $expectedBody = !$owned && $viewer->properties['Enabled'] && $viewer->properties['WebEnabled'] ? 'Not found' : '';
+    check(http_response_code() === ($owned ? 403 : 404) && $body === $expectedBody,
         'event routing for ' . $viewer->InstanceID . ' at ' . $hook);
 }
 $beforeHooks = $checks;
 $legacy = 'webhook_for_google_events';
 $old = viewer();
+$old->properties['WebEnabled']=true;
+$registry=[['Hook'=>'/hook/portal','TargetID'=>999],['Hook'=>'/hook/custom','TargetID'=>7]];
+$original=$registry;
+$internal=[['Hook'=>'other','TargetID'=>92],['Hook'=>'pool','TargetID'=>7],['Hook'=>$legacy,'TargetID'=>7],['Hook'=>'google_nest_7','TargetID'=>7]];
 $old->properties['HookName'] = $old->attributes['RegisteredHookName'] = 'pool';
 $old->ApplyChanges();
-check($old->registered === [$legacy, 'pool'], 'upgraded viewer keeps both URLs');
+check(!$writes && $old->timers['HookTimer']>0,'No cross-module write in apply');
+$dirty=true;$old->SyncWebHooks();check(!$writes && $old->timers['HookTimer']===1000,'Preserve pending changes');
+$dirty=false;$locked=true;$old->SyncWebHooks();check(!$writes && $internal[1]['Hook']==='pool','Do not race Portal');
+$locked=false;$old->SyncWebHooks();
+check(ownedHooks(7)===['custom',$legacy,'google_nest_7','pool'] && $writes===1,'Migration keeps URLs');
+check($internal===[['Hook'=>'other','TargetID'=>92]],'Only migrate own internal hooks');
+$old->SyncWebHooks();check($writes===1,'Stable registration');
+$cameraMap=['a'=>['label'=>'Side gate','type'=>'sdm.devices.types.CAMERA'],'b'=>['label'=>'Portal','type'=>'sdm.devices.types.CAMERA']];
+(new ReflectionMethod($old,'RegisterGeneratedCameraHooks'))->invoke($old,$cameraMap);
+$old->SyncWebHooks();
+check(ownedHooks(7)===['custom',$legacy,'google_nest_7','pool','side_gate'],'Add available generated routes only');
+$old->ApplyChanges();$old->SyncWebHooks();
+check(!in_array('side_gate',ownedHooks(7),true),'Drop obsolete camera links');
 checkEventRoute($old, $legacy, true);
 
 foreach ([41 => 42, 42 => 41] as $id => $otherID) {
     $new = viewer();
     $new->InstanceID = $id;
+    $new->properties['WebEnabled']=true;
     $new->properties['HookName'] = 'viewer_' . $id;
     $route = $legacy . '_' . $id;
     $level = 10101;
     $new->ApplyChanges();
-    check(!$new->registered, 'no hooks before kernel readiness');
+    check(!ownedHooks($id), 'no hooks before kernel readiness');
     $level = KR_READY;
     $new->RetryStartup();
-    check($new->registered === [$route, 'viewer_' . $id], 'distinct new event hook');
+    $new->SyncWebHooks();
+    check(ownedHooks($id) === [$route,'google_nest_'.$id, 'viewer_' . $id], 'distinct new event hook');
     checkEventRoute($new, $route, true);
     checkEventRoute($new, $legacy, false);
     checkEventRoute($new, $legacy . '_' . $otherID, false);
     checkEventRoute($old, $route, false);
     $new->properties['HookName'] = 'renamed_' . $id;
     $new->ApplyChanges();
-    check(array_slice($new->registered, -2) === [$route, 'renamed_' . $id], 'viewer rename preserves event URL');
-    $new->buffers = $new->registered = $new->removed = [];
+    $new->SyncWebHooks();
+    check(ownedHooks($id) === [$route,'google_nest_'.$id, 'renamed_' . $id], 'viewer rename preserves event URL');
+    $new->buffers = [];
     $new->Create();
     $new->ApplyChanges();
-    check($new->registered === [$route, 'renamed_' . $id], 'restart retains per-instance routing');
+    $new->SyncWebHooks();
+    check(ownedHooks($id) === [$route,'google_nest_'.$id, 'renamed_' . $id], 'restart retains per-instance routing');
+    $new->properties['WebEnabled']=false;$new->ApplyChanges();$new->SyncWebHooks();
+    check(ownedHooks($id)===[$route],'Disable HTML only');
+    $new->properties['Enabled']=false;$new->ApplyChanges();$new->SyncWebHooks();
+    check(!ownedHooks($id),'Disable all routes');
     $new->Destroy();
-    check($new->removed === [$route, 'renamed_' . $id], 'remove only the current viewer hooks');
+    check(!ownedHooks($id), 'remove only the current viewer hooks');
     checkEventRoute($new, $route, false);
     checkEventRoute($old, $legacy, true);
 }
 $failed = viewer();
-$failed->rejectHook = $legacy . '_' . $failed->InstanceID;
+$failed->InstanceID=66;
+$failed->properties['WebEnabled']=true;
+$failed->properties['HookName']='portal';
+$before=$registry;
 $failed->ApplyChanges();
-checkEventRoute($failed, $failed->rejectHook, false);
+$failed->SyncWebHooks();
+check($registry===$before && $failed->status===202,'No partial registration on conflicting owner');
 $failed->Destroy();
-check(!in_array($failed->rejectHook, $failed->removed, true), 'never remove a rejected hook');
+check($registry===$before,'Never remove a rejected hook');
+$internal[]=['Hook'=>'viewer_66','TargetID'=>999];
+$failed->properties['HookName']='viewer_66';$failed->ApplyChanges();$failed->SyncWebHooks();
+check($registry===$before && $failed->status===202 && count($internal)===2,'Internal collision is preserved');
 $old->Destroy();
-check($old->removed === [$legacy, 'pool'], 'legacy destroy retains previous behavior');
+check($registry===$original,'Remove only managed rows');
 echo "Startup regression: $beforeHooks checks passed.\n";
 echo "Event hook regression: " . ($checks - $beforeHooks) . " checks passed.\n";

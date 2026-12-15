@@ -1,6 +1,14 @@
 # Google Nest 2.0 · installation and recovery
 
-Review candidate, build 6. Use IP-Symcon Module Control with the approved merged revision of fisart/GoogleNestCameras. Keep the existing library, module GUID, NESTCAM prefix and instance IDs. Update Portal and Dokumentation separately. Keep the current encrypted recovery generation and vault recovery copy before changes.
+Version 2.0.1, build 7. Use IP-Symcon Module Control with the approved merged revision of fisart/GoogleNestCameras. Keep the existing library, module GUID, NESTCAM prefix and instance IDs. Update Portal and Dokumentation separately. Keep the current encrypted recovery generation and vault recovery copy before changes.
+
+### User-defined hooks and camera status
+
+After startup, check WebHook Control → Hooks (User-Defined). Each configured viewer keeps its dashboard, base viewer, optional individual camera paths and signed Google event path. The module migrates its own internal routes. Finish any pending WebHook Control changes first. A conflicting owner blocks registration. Resolve the conflict before reapplying Nest. The ManagedHookPaths attribute records only the paths managed by this instance. Disabling web access leaves the signed event path active. Disabling the instance removes its managed paths.
+
+Portal 1.46 discovers active Nest dashboards from this list. Verify both links and the System portal return button using a signed-in browser. For native Secrets, a ready adapter and its bound backend identify the same vault.
+
+The overview distinguishes Google’s online and offline counts from missing status. A successful video playback leaves a timestamp under a hashed camera key in this tab. For five minutes it can indicate recent playback where Google reports no status. The dashboard never starts a stream to check connectivity.
 
 ## System layout
 
