@@ -1,6 +1,6 @@
 # Google Nest 2.0 · installation and recovery
 
-Version 2.0.1, build 7. Use IP-Symcon Module Control with the approved merged revision of fisart/GoogleNestCameras. Keep the existing library, module GUID, NESTCAM prefix and instance IDs. Update Portal and Dokumentation separately. Keep the current encrypted recovery generation and vault recovery copy before changes.
+Version 2.0.2, build 8. Use IP-Symcon Module Control with the approved merged revision of fisart/GoogleNestCameras. Keep the existing library, module GUID, NESTCAM prefix and instance IDs. Update Portal and Dokumentation separately. Keep the current encrypted recovery generation and vault recovery copy before changes.
 
 ### User-defined hooks and camera status
 
