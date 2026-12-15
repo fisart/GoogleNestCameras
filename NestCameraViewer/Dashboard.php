@@ -1,8 +1,11 @@
 <?php
 declare(strict_types=1);
+require_once __DIR__.'/Thermostat.php';
 
 trait NestDashboard
 {
+    use NestThermostat;
+
     private function dashboardHook(): string
     {
         return 'google_nest_'.$this->InstanceID;
@@ -58,6 +61,10 @@ trait NestDashboard
                 $v=$traits['sdm.devices.traits.'.$trait][$field]??null;
                 if ($v!==null) $row['values'][$trait]=is_array($v)?implode(', ',$v):$v;
             }
+            if ($row['kind']==='THERMOSTAT') {
+                $row['controls']=$this->thermostatState($traits);
+                $row['validFor']=max(0,(int)$this->GetBuffer('LastSync')+max(120,2*$this->ReadPropertyInteger('AutoRefreshSeconds'))-time());
+            }
             $rows[$id]=$row;
         }
         uasort($rows,static fn($a,$b)=>($a['order']<=>$b['order'])?:strnatcasecmp($a['label'],$b['label']));
@@ -105,6 +112,7 @@ trait NestDashboard
                 echo AFSystemPortalNavigationV1::inject($html,$this->ReadPropertyInteger('VaultInstanceID'),$this->ReadPropertyInteger('PortalInstanceID'));
                 return;
             case 'state': $this->SendJson($this->dashboardData()); return;
+            case 'thermostat': $this->SendJson($this->applyThermostat($_POST)); return;
             case 'export':
                 header('Content-Disposition: attachment; filename="nest-config.json"');
                 header('Content-Type: application/json'); echo $this->ExportConfiguration(); return;

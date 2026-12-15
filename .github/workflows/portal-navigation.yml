@@ -14,9 +14,11 @@ jobs:
           for file in NestCameraViewer/*.php; do php -l "$file"; done
           php -n .tests/startup.php
           php -n .tests/nest-v2.php
+          php -n .tests/thermostat.php
           php .tests/push.php
       - name: Dashboard layout and video privacy
         run: |
           npm install --no-save --ignore-scripts playwright@1.56.1
           npx playwright install --with-deps chromium
           node .tests/dashboard.cjs
+          node .tests/thermostat.cjs

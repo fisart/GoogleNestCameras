@@ -54,7 +54,7 @@ trait NestSecurity
                 } else $this->SendJson(['ok'=>false,'error'=>'Sign in again.'],401);
                 return false;
             }
-            $write=in_array($action,['generate','extend','stop','preview','import','clearLog'],true);
+            $write=in_array($action,['generate','extend','stop','preview','import','clearLog','thermostat'],true);
             if (($_SERVER['REQUEST_METHOD']??'')!==($write?'POST':'GET')) { http_response_code(405); return false; }
             if ($write) {
                 $origin=strtolower($_SERVER['HTTP_ORIGIN']??'');
