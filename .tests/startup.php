@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 // Run with php -n .tests/startup.php. No Symcon runtime, network or real credentials.
-const IPS_KERNELMESSAGE = 100, KR_READY = 10103, KL_ERROR = 1, KL_MESSAGE = 2;
+const IPS_KERNELMESSAGE = 100, KR_READY = 10103, IS_STANDBY = 106, KL_ERROR = 1, KL_MESSAGE = 2;
 const CURLOPT_RETURNTRANSFER = 1, CURLOPT_HTTPHEADER = 2, CURLOPT_TIMEOUT = 3,
     CURLOPT_SSL_VERIFYPEER = 4, CURLOPT_SSL_VERIFYHOST = 5, CURLOPT_CUSTOMREQUEST = 6,
     CURLINFO_HTTP_CODE = 7, CURLOPT_POST = 8, CURLOPT_POSTFIELDS = 9;
@@ -90,7 +90,7 @@ class IPSModuleStrict {
     public function GetBuffer($key) { return $this->buffers[$key] ?? ''; }
     public function SetBuffer($key,$v) { $this->buffers[$key] = $v; }
     public function GetStatus() { return $this->status; }
-    public function SetStatus($s) { $this->status = $s; }
+    public function SetStatus($s) { check(in_array($s, [102, 104, IS_STANDBY], true) || $s >= 200, "unsupported instance status"); $this->status = $s; }
     public function SetValue($key,$v) {
         $this->values[$key] = $v;
         if ($key === 'AccessTokenExpiresAt') $GLOBALS['expiry'] = $v;
