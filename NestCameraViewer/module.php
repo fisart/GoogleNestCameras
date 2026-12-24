@@ -215,7 +215,7 @@ class NestCameraViewer extends IPSModuleStrict
                 $this->SetBuffer('StartupRetries', (string) ($remaining - 1));
                 if ($remaining === 60 || $pending !== $waiting) {
                     $this->SetBuffer('StartupPending', $waiting);
-                    $this->SetStatus(self::STATUS_CREATING);
+                    $this->SetStatus(IS_STANDBY);
                     $this->SetValue('StreamStatus', 'Waiting for ' . $waiting);
                 }
                 $this->SetTimerInterval('StartupTimer', 1000);
