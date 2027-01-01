@@ -23,10 +23,11 @@ function IPS_SetProperty($id,$key,$value){
     $GLOBALS['registry']=json_decode($value,true,32,JSON_THROW_ON_ERROR);
 }
 function IPS_ApplyChanges($id){check($id===10,'wrong control');++$GLOBALS['writes'];}
+function IPS_LogMessage($sender, $message){$GLOBALS['cleanupMessage'] = $message;}
 function ownedHooks($id){return array_values(array_map(fn($r)=>substr($r['Hook'],6),array_filter($GLOBALS['registry'],fn($r)=>$r['TargetID']===$id)));}
 function IPS_GetInstanceListByModuleID($module){return [10];}
 function IPS_GetKernelRunlevel() { return $GLOBALS['level']; }
-function IPS_InstanceExists($id) { return in_array($id, [10, 11], true); }
+function IPS_InstanceExists($id) { return in_array($id, [10, 11, ...($GLOBALS['existingViewers'] ?? [])], true); }
 function IPS_GetInstance($id) {
     $type = $id === 10 ? '{7C5A3841-3F7B-4D2A-9E1C-5B6D8F9A0E12}' : '{52165EDD-B2C0-40EC-8A59-42A97319B6E2}';
     return ['InstanceStatus' => $GLOBALS['status'][$id], 'ModuleInfo' => ['ModuleID' => $GLOBALS['types'][$id] ?? $type]];
@@ -73,6 +74,8 @@ function curl_error($ch) { return ''; }
 
 class IPSModuleStrict {
     public int $InstanceID = 7, $status = 0;
+    public bool $interfaceAvailable = true;
+    public bool $destroyed = false;
     public array $buffers = [], $timers = [], $values = [], $attributes = [], $messages = [];
     public array $properties = ['Enabled'=>true,'WebEnabled'=>false,'VaultInstanceID'=>10, 'AutoRefreshSeconds'=>30, 'ExternalAccessTokenVariableID'=>30,
         'ExternalRefreshTokenVariableID'=>31, 'OAuthConnectionIdent'=>'fake/record'];
@@ -84,11 +87,15 @@ class IPSModuleStrict {
         $this->timers[$name] = $ms;
     }
     public function SetTimerInterval($name,$ms) {
+        if (!$this->interfaceAvailable) throw new RuntimeException('InstanceInterface is not available');
         check(isset($this->timers[$name]), 'unregistered timer');
         $this->timers[$name] = $ms;
     }
     public function GetBuffer($key) { return $this->buffers[$key] ?? ''; }
-    public function SetBuffer($key,$v) { $this->buffers[$key] = $v; }
+    public function SetBuffer($key,$v) {
+        if (!$this->interfaceAvailable) throw new RuntimeException('InstanceInterface is not available');
+        $this->buffers[$key] = $v;
+    }
     public function GetStatus() { return $this->status; }
     public function SetStatus($s) { check(in_array($s, [102, 104, IS_STANDBY], true) || $s >= 200, "unsupported instance status"); $this->status = $s; }
     public function SetValue($key,$v) {
@@ -99,7 +106,10 @@ class IPSModuleStrict {
     public function ReadPropertyBoolean($key) { return $this->properties[$key] ?? false; }
     public function ReadPropertyString($key) { return $this->properties[$key] ?? ''; }
     public function ReadAttributeInteger($key) { return 45; }
-    public function ReadAttributeString($key) { return $this->attributes[$key] ?? ''; }
+    public function ReadAttributeString($key) {
+        if (!$this->interfaceAvailable) throw new RuntimeException('InstanceInterface is not available');
+        return $this->attributes[$key] ?? '';
+    }
     public function WriteAttributeString($key,$v) { $this->attributes[$key] = $v; }
     public function GetIDForIdent($key) { return $key === 'AccessTokenExpiresAt' ? 33 : 32; }
     public function RegisterAttributeBoolean($key,$default) { $this->attributes[$key] ??= $default; }
@@ -113,7 +123,7 @@ class IPSModuleStrict {
         }
         throw new RuntimeException('Unexpected internal hook removal');
     }
-    public function Destroy(): void {}
+    public function Destroy(): void { $this->destroyed = true; }
     public function LogMessage(...$args) {}
     public function __call($name,$args) {
         if (!preg_match('/^Register(Property|Attribute|Variable)/', $name)) throw new Exception($name);
@@ -328,6 +338,29 @@ $internal[]=['Hook'=>'viewer_66','TargetID'=>999];
 $failed->properties['HookName']='viewer_66';$failed->ApplyChanges();$failed->SyncWebHooks();
 check($registry===$before && $failed->status===202 && count($internal)===2,'Internal collision is preserved');
 $old->Destroy();
-check($registry===$original,'Remove only managed rows');
+$otherTargets = [$original[0]];
+check($registry===$otherTargets,'Remove routes to deleted target and preserve other targets');
+
+$unloading = viewer();
+$unloading->InstanceID = 67;
+$fixtureHook = ['Hook'=>'/hook/destroy_fixture', 'TargetID'=>67];
+$registry[] = $fixtureHook;
+$before = $registry;
+$existingViewers = [67];
+$unloading->interfaceAvailable = false;
+$unloading->Destroy();
+check($unloading->destroyed && $registry === $before, 'Update delegates teardown and retains routes without the interface');
+
+$deleting = viewer();
+$deleting->InstanceID = 67;
+$existingViewers = [];
+$deleting->interfaceAvailable = false;
+$dirty = true;
+$deleting->Destroy();
+check($deleting->destroyed && $registry === $before && isset($cleanupMessage), 'Pending registry edits are preserved and reported');
+$dirty = false;
+$deleting->Destroy();
+check($deleting->destroyed && $registry === $otherTargets, 'Deletion removes only the deleted target without the interface');
+
 echo "Startup regression: $beforeHooks checks passed.\n";
 echo "Event hook regression: " . ($checks - $beforeHooks) . " checks passed.\n";
