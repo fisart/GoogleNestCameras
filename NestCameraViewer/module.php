@@ -2793,6 +2793,15 @@ class NestCameraViewer extends IPSModuleStrict
     {
         $profile = '';
 
+        if ($traitName === 'sdm.devices.traits.ThermostatTemperatureSetpoint'
+            && ($fieldPath === 'heatCelsius' || $fieldPath === 'coolCelsius')) {
+            // Existing setpoints may be integers. Preserve their ID and profile.
+            if (IPS_GetVariable($varID)['VariableType'] !== VARIABLETYPE_FLOAT) {
+                return;
+            }
+            $type = 'float';
+        }
+
         if ($fieldPath === 'ambientHumidityPercent') {
             if ($type === 'integer') {
                 $profile = '~Humidity';
