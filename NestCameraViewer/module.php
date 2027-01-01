@@ -364,16 +364,44 @@ class NestCameraViewer extends IPSModuleStrict
 
     public function Destroy(): void
     {
-        $this->SetTimerInterval('RefreshTimer', 0);
-
-        $this->SetTimerInterval('HookTimer', 0);
-        if (IPS_GetKernelRunlevel() === KR_READY && !IPS_InstanceExists($this->InstanceID)) {
-            try { $this->reconcileHooks([]); }
-            catch (Throwable $e) { $this->LogMessage('Check WebHook Control after Nest removal.', KL_MESSAGE); }
+        try {
+            // Symcon owns the timers and buffers. The instance interface can be gone at this point.
+            if (IPS_GetKernelRunlevel() !== KR_READY || IPS_InstanceExists($this->InstanceID)) {
+                return;
+            }
+            if (!IPS_SemaphoreEnter('ALPORT.WebhookControl', 1000)) {
+                throw new RuntimeException('WebHook Control is busy.');
+            }
+            try {
+                $ids = IPS_GetInstanceListByModuleID('{015A6EB8-D6E5-4B93-B496-0D3F77AE9FE1}');
+                if (count($ids) !== 1 || IPS_HasChanges($ids[0])) {
+                    throw new RuntimeException('WebHook Control is unavailable or has pending changes.');
+                }
+                $control = $ids[0];
+                $raw = IPS_GetProperty($control, 'Hooks');
+                $hooks = json_decode($raw, true, 32, JSON_THROW_ON_ERROR);
+                if (!is_array($hooks) || !array_is_list($hooks)) {
+                    throw new RuntimeException('Invalid hook list.');
+                }
+                $remaining = array_values(array_filter($hooks, fn ($hook) => (int) ($hook['TargetID'] ?? 0) !== $this->InstanceID));
+                if ($remaining !== $hooks) {
+                    if (IPS_HasChanges($control) || IPS_GetProperty($control, 'Hooks') !== $raw) {
+                        throw new RuntimeException('WebHook Control changed during cleanup.');
+                    }
+                    IPS_SetProperty($control, 'Hooks', json_encode($remaining, JSON_THROW_ON_ERROR));
+                    IPS_ApplyChanges($control);
+                    if (IPS_HasChanges($control) || json_decode(IPS_GetProperty($control, 'Hooks'), true) != $remaining) {
+                        throw new RuntimeException('Hook readback failed.');
+                    }
+                }
+            } finally {
+                IPS_SemaphoreLeave('ALPORT.WebhookControl');
+            }
+        } catch (Throwable $e) {
+            IPS_LogMessage('NestCameraViewer', 'Check WebHook Control after removing Nest instance ' . $this->InstanceID . ': ' . $e->getMessage());
+        } finally {
+            parent::Destroy();
         }
-        $this->SetBuffer('RegisteredEventHookName', '');
-        $this->SetTimerInterval('PulseResetTimer', 0);
-        parent::Destroy();
     }
 
     public function GetMatchedDevices(): string
